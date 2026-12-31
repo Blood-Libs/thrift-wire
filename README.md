@@ -1,5 +1,9 @@
 # `thrift_wire` — Pure Blood Apache Thrift Wire Protocols & IDL Parser
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/thrift-wire@v0.1.0 --name thrift_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Complete, clean-room implementation of **Apache Thrift Binary Protocol (`TBinaryProtocol`)**,
 **Apache Thrift Compact Protocol (`TCompactProtocol`)**, **Framed Transport (`TFramedTransport`)**,
 **`TApplicationException`**, **Dynamic `ThriftValue` & Zero-AST Binary ↔ Compact Transcoding**, and
@@ -149,6 +153,27 @@ blood check
 blood lint
 blood test --engine vm
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `thrift` 0.25.0 + `uuid` 1 using identical fixtures, identical FNV-1a 64-bit output checksums (`11314485558240098071`), ABBA interleaving, and `5×` liveness gates. Full harness and all 116 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 114-thrift-wire Benchmark Workload (Apache Thrift Binary & Compact Decode + Cross-Protocol Re-encode)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.255 ms/call | 0.439 ms/call | **Blood 1.72× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2136 KiB | 2188 KiB | -2% |
+| **Native ELF binary** (stripped release) | 210.6 KiB | 355.5 KiB | -41% |
+| **Release build time** (cold) | 2.2s | 6.8s | 3.1× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.419 ms/call | 0.755 ms/call | **Blood 1.80× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 123.0 KiB / **26.4 KiB** | 96.0 KiB / 30.8 KiB | -14% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 47.3 KiB / **14.0 KiB** | 71.9 KiB / 26.3 KiB | -47% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0` (2.04s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.72× faster natively** (`0.255 ms` vs `0.439 ms`) and **Blood is 1.80× faster in WASM32** (-47% `Oz` gz), with `0 unsafe`, `caps: []`, -41% native ELF, and -2% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
