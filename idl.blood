@@ -1,0 +1,1088 @@
+/// Complete Apache Thrift `.thrift` IDL lexer and recursive-descent parser.
+///
+/// Covers the full Apache Thrift IDL grammar (`doc/specs/idl.md` + `ThriftTest.thrift` + `AnnotationTest.thrift`):
+/// - Comments: `# ...`, `// ...`, `/* ... */` / `/** ... */`
+/// - Headers: `include`, `cpp_include`, `namespace` (`*` or language scope + optional annotations),
+///   legacy `php_namespace` / `xsd_namespace`
+/// - Definitions: `const`, `typedef`, `enum` (with auto-numbering & annotations), `senum`,
+///   `struct`, `union`, `exception`, `service` (`extends`, `oneway`/`async`, `throws`)
+/// - Types: `bool`, `byte`, `i8`, `i16`, `i32`, `i64`, `double`, `string`, `binary`, `slist`, `uuid`,
+///   `list<T>`, `set<T>`, `map<K, V>` (with optional `cpp_type "..."` and nested type annotations)
+/// - Fields: optional field IDs (`1:`), `required`/`optional`/default, default `ConstValue`,
+///   `xsd_optional`/`xsd_nillable`/`xsd_attrs`, annotations `(k = "v", flag)`
+/// - Constants: signed/hex ints, floats with exponent, bools, string literals, dotted identifiers,
+///   lists `[...]`, and maps `{k: v}`
+namespace thrift_wire
+
+priv const MAX_IDL_DEPTH: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// Public IDL AST
+// ---------------------------------------------------------------------------
+
+/// A `(key = "value")` or `(flag)` type/definition annotation.
+/// Per the Thrift IDL spec, a key without an explicit value defaults to `"1"`.
+@derive(Eq, Show)
+pub struct IdlAnnotation {
+    pub key: str
+    pub value: str
+}
+
+/// Top-level Thrift IDL document.
+@derive(Eq, Show)
+pub struct IdlDocument {
+    pub headers: Vec<IdlHeader>
+    pub definitions: Vec<IdlDefinition>
+}
+
+/// Document header declaration (`include`, `cpp_include`, `namespace`).
+@derive(Eq, Show)
+pub enum IdlHeader {
+    Include(str)
+    CppInclude(str)
+    Namespace {
+        pub scope: str
+        pub name: str
+        pub annotations: Vec<IdlAnnotation>
+    }
+}
+
+/// Kind of composite record definition.
+@derive(Copy, Eq, Show)
+pub enum StructKind {
+    Struct
+    Union
+    Exception
+}
+
+/// Field requiredness modifier.
+@derive(Copy, Eq, Show)
+pub enum FieldReq {
+    Default
+    Required
+    Optional
+}
+
+/// Base, container, or user-defined Thrift IDL type.
+@derive(Eq, Show)
+pub enum IdlType {
+    Bool
+    Byte
+    I8
+    I16
+    I32
+    I64
+    Double
+    String
+    Binary
+    Slist
+    Uuid
+    Ident(str)
+    List {
+        pub elem: Box<IdlAnnotatedType>
+        pub cpp_type: Option<str>
+    }
+    Set {
+        pub elem: Box<IdlAnnotatedType>
+        pub cpp_type: Option<str>
+    }
+    Map {
+        pub key: Box<IdlAnnotatedType>
+        pub value: Box<IdlAnnotatedType>
+        pub cpp_type: Option<str>
+    }
+}
+
+/// An `IdlType` paired with its trailing type annotations.
+@derive(Eq, Show)
+pub struct IdlAnnotatedType {
+    pub ty: IdlType
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// Entry inside a constant map literal `{ key: value }`.
+@derive(Eq, Show)
+pub struct IdlConstMapEntry {
+    pub key: IdlConstValue
+    pub value: IdlConstValue
+}
+
+/// Constant value expression used in `const` definitions and field defaults.
+@derive(Eq, Show)
+pub enum IdlConstValue {
+    Int(i64)
+    DoubleBits(u64)
+    Bool(bool)
+    String(str)
+    Ident(str)
+    List(Vec<IdlConstValue>)
+    Map(Vec<IdlConstMapEntry>)
+}
+
+/// Extract an `f64` from `.DoubleBits`.
+@inline(always)
+pub fn IdlConstValue.as_double(v: IdlConstValue) -> Option<f64> {
+    match v {
+        .DoubleBits(bits) => .Some(std.f64.from_bits(bits)),
+        _ => .None,
+    }
+}
+
+/// Single enum member with both explicit value (if written) and resolved auto-numbered value.
+@derive(Eq, Show)
+pub struct IdlEnumValue {
+    pub name: str
+    pub explicit_value: Option<i32>
+    pub value: i32
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// Struct, union, exception, parameter, or throws field definition.
+@derive(Eq, Show)
+pub struct IdlField {
+    pub id: Option<i16>
+    pub requiredness: FieldReq
+    pub field_type: IdlAnnotatedType
+    pub name: str
+    pub default_value: Option<IdlConstValue>
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// RPC method definition inside a `service`.
+@derive(Eq, Show)
+pub struct IdlFunction {
+    pub oneway: bool
+    pub return_type: Option<IdlAnnotatedType>
+    pub name: str
+    pub params: Vec<IdlField>
+    pub throws: Vec<IdlField>
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// `const` declaration.
+@derive(Eq, Show)
+pub struct IdlConstDef {
+    pub field_type: IdlAnnotatedType
+    pub name: str
+    pub value: IdlConstValue
+}
+
+/// `typedef` declaration.
+@derive(Eq, Show)
+pub struct IdlTypedefDef {
+    pub target: IdlAnnotatedType
+    pub name: str
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// `enum` declaration.
+@derive(Eq, Show)
+pub struct IdlEnumDef {
+    pub name: str
+    pub values: Vec<IdlEnumValue>
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// Legacy `senum` (string enum) declaration.
+@derive(Eq, Show)
+pub struct IdlSenumDef {
+    pub name: str
+    pub values: Vec<str>
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// `struct`, `union`, or `exception` declaration.
+@derive(Eq, Show)
+pub struct IdlStructDef {
+    pub kind: StructKind
+    pub name: str
+    pub fields: Vec<IdlField>
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// `service` declaration.
+@derive(Eq, Show)
+pub struct IdlServiceDef {
+    pub name: str
+    pub extends_name: Option<str>
+    pub functions: Vec<IdlFunction>
+    pub annotations: Vec<IdlAnnotation>
+}
+
+/// Top-level Thrift IDL definition.
+@derive(Eq, Show)
+pub enum IdlDefinition {
+    Const(IdlConstDef)
+    Typedef(IdlTypedefDef)
+    Enum(IdlEnumDef)
+    Senum(IdlSenumDef)
+    Struct(IdlStructDef)
+    Service(IdlServiceDef)
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Ident
+    Str
+    Int
+    Float
+    Colon
+    Comma
+    Semi
+    Eq
+    LBrace
+    RBrace
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LAngle
+    RAngle
+    Star
+    Eof
+}
+
+priv struct Token {
+    priv kind: TokKind
+    priv text: str
+    priv int_val: i64
+    priv float_bits: u64
+    priv line: u32
+    priv col: u32
+}
+
+@inline(always)
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+@inline(always)
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+priv fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+@inline(always)
+priv fn hex_val(b: u8) -> u64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_u64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_u64()
+    } else {
+        (b - 87u8).to_u64()
+    }
+}
+
+@inline(always)
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == 95u8
+}
+
+@inline(always)
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 95u8 || b == 46u8
+}
+
+@derive(Copy)
+priv struct Lexer {
+    priv src: [u8]
+    priv pos: u64
+    priv line: u32
+    priv col: u32
+}
+
+priv fn Lexer.new(src: [u8]) -> Lexer {
+    Lexer { src, pos: 0u64, line: 1u32, col: 1u32 }
+}
+
+@inline(always)
+priv fn Lexer.advance(mut lx: Lexer) -> u8 {
+    let b: u8 = lx.src[lx.pos]
+    lx.pos += 1u64
+    if b == 10u8 {
+        lx.line += 1u32
+        lx.col = 1u32
+    } else {
+        lx.col += 1u32
+    }
+    b
+}
+
+priv fn Lexer.skip_ws_and_comments(mut lx: Lexer) fails { ThriftError } {
+    let n: u64 = lx.src.len()
+    while lx.pos < n {
+        let b: u8 = lx.src[lx.pos]
+        // Whitespace: space, tab, CR, LF, form feed, vertical tab
+        if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 12u8 || b == 11u8 {
+            let _ = lx.advance()
+        } else if b == 35u8 {
+            // `#` line comment
+            while lx.pos < n && lx.src[lx.pos] != 10u8 {
+                let _ = lx.advance()
+            }
+        } else if b == 47u8 && lx.pos + 1u64 < n && lx.src[lx.pos + 1u64] == 47u8 {
+            // `//` line comment
+            while lx.pos < n && lx.src[lx.pos] != 10u8 {
+                let _ = lx.advance()
+            }
+        } else if b == 47u8 && lx.pos + 1u64 < n && lx.src[lx.pos + 1u64] == 42u8 {
+            // `/* ... */` block comment
+            let start_line: u32 = lx.line
+            let start_col: u32 = lx.col
+            let _ = lx.advance()
+            let _ = lx.advance()
+            let closed: bool = false
+            while lx.pos + 1u64 < n {
+                if lx.src[lx.pos] == 42u8 && lx.src[lx.pos + 1u64] == 47u8 {
+                    let _ = lx.advance()
+                    let _ = lx.advance()
+                    closed = true
+                    break
+                }
+                let _ = lx.advance()
+            }
+            if !closed {
+                fail .IdlSyntax { line: start_line, col: start_col, kind: .UnterminatedComment }
+            }
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Lexer.read_string(mut lx: Lexer, quote: u8) -> Token fails { ThriftError } {
+    let start_line: u32 = lx.line
+    let start_col: u32 = lx.col
+    let _ = lx.advance()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = lx.src.len()
+    while lx.pos < n {
+        let b: u8 = lx.advance()
+        if b == quote {
+            let text: str = out.into_str() catch {
+                std.Malformed { .. } => fail .IdlSyntax { line: start_line, col: start_col, kind: .UnterminatedString },
+            }
+            return Token { kind: .Str, text, int_val: 0i64, float_bits: 0u64, line: start_line, col: start_col }
+        }
+        if b == 10u8 {
+            fail .IdlSyntax { line: start_line, col: start_col, kind: .UnterminatedString }
+        }
+        if b == 92u8 {
+            if lx.pos >= n {
+                fail .IdlSyntax { line: start_line, col: start_col, kind: .UnterminatedString }
+            }
+            let esc: u8 = lx.advance()
+            if esc == 34u8 { out.push_byte(34u8) }
+            else if esc == 39u8 { out.push_byte(39u8) }
+            else if esc == 92u8 { out.push_byte(92u8) }
+            else if esc == 110u8 { out.push_byte(10u8) }
+            else if esc == 114u8 { out.push_byte(13u8) }
+            else if esc == 116u8 { out.push_byte(9u8) }
+            else {
+                fail .IdlSyntax { line: lx.line, col: lx.col, kind: .InvalidEscape }
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail .IdlSyntax { line: start_line, col: start_col, kind: .UnterminatedString }
+}
+
+priv fn Lexer.read_number(mut lx: Lexer) -> Token fails { ThriftError } {
+    let start_line: u32 = lx.line
+    let start_col: u32 = lx.col
+    let start_pos: u64 = lx.pos
+    let n: u64 = lx.src.len()
+    let neg: bool = false
+    if lx.src[lx.pos] == 45u8 {
+        neg = true
+        let _ = lx.advance()
+    } else if lx.src[lx.pos] == 43u8 {
+        let _ = lx.advance()
+    }
+    if lx.pos >= n {
+        fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber }
+    }
+    // Hexadecimal integer `0x...` / `0X...`
+    if lx.src[lx.pos] == 48u8 && lx.pos + 1u64 < n && (lx.src[lx.pos + 1u64] == 120u8 || lx.src[lx.pos + 1u64] == 88u8) {
+        let _ = lx.advance()
+        let _ = lx.advance()
+        let digits: u64 = 0u64
+        let acc: u64 = 0u64
+        while lx.pos < n && is_hex_digit(lx.src[lx.pos]) {
+            let d: u64 = hex_val(lx.advance())
+            if acc > 0x0FFF_FFFF_FFFF_FFFFu64 {
+                fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber }
+            }
+            acc = (acc << 4u64) | d
+            digits += 1u64
+        }
+        if digits == 0u64 {
+            fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber }
+        }
+        let val: i64 = if neg {
+            if acc == 0x8000_0000_0000_0000u64 {
+                std.i64.MIN
+            } else if acc > 0x7FFF_FFFF_FFFF_FFFFu64 {
+                fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber }
+            } else {
+                0i64 - acc.to_i64()
+            }
+        } else {
+            acc.to_i64()
+        }
+        return Token { kind: .Int, text: "", int_val: val, float_bits: 0u64, line: start_line, col: start_col }
+    }
+    let has_digits: bool = false
+    let is_float: bool = false
+    while lx.pos < n && is_ascii_digit(lx.src[lx.pos]) {
+        let _ = lx.advance()
+        has_digits = true
+    }
+    if lx.pos < n && lx.src[lx.pos] == 46u8 {
+        is_float = true
+        let _ = lx.advance()
+        while lx.pos < n && is_ascii_digit(lx.src[lx.pos]) {
+            let _ = lx.advance()
+            has_digits = true
+        }
+    }
+    if !has_digits {
+        fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber }
+    }
+    if lx.pos < n && (lx.src[lx.pos] == 101u8 || lx.src[lx.pos] == 69u8) {
+        is_float = true
+        let _ = lx.advance()
+        if lx.pos < n && (lx.src[lx.pos] == 43u8 || lx.src[lx.pos] == 45u8) {
+            let _ = lx.advance()
+        }
+        let exp_digits: u64 = 0u64
+        while lx.pos < n && is_ascii_digit(lx.src[lx.pos]) {
+            let _ = lx.advance()
+            exp_digits += 1u64
+        }
+        if exp_digits == 0u64 {
+            fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber }
+        }
+    }
+    let raw_slice: [u8] = lx.src[start_pos..lx.pos]
+    let num_str: str = std.bytes.to_str(raw_slice) catch {
+        std.Malformed { .. } => fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber },
+    }
+    if is_float {
+        let fv: f64 = std.num.parse_f64(num_str) catch {
+            std.Malformed { .. } => fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber },
+        }
+        Token {
+            kind: .Float,
+            text: "",
+            int_val: 0i64,
+            float_bits: std.f64.to_bits(fv),
+            line: start_line,
+            col: start_col,
+        }
+    } else {
+        // Strip leading `+` because `std.num.parse_i64` may not accept unary `+`.
+        let parse_slice: [u8] = if raw_slice.len() > 0u64 && raw_slice[0u64] == 43u8 {
+            raw_slice[1u64..raw_slice.len()]
+        } else {
+            raw_slice
+        }
+        let clean_str: str = std.bytes.to_str(parse_slice) catch {
+            std.Malformed { .. } => fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber },
+        }
+        let iv: i64 = std.num.parse_i64(clean_str) catch {
+            std.Malformed { .. } => fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber },
+            std.Overflow { .. } => fail .IdlSyntax { line: start_line, col: start_col, kind: .InvalidNumber },
+        }
+        Token { kind: .Int, text: "", int_val: iv, float_bits: 0u64, line: start_line, col: start_col }
+    }
+}
+
+priv fn tokenize_idl(src: [u8]) -> Vec<Token> fails { ThriftError } {
+    let lx: Lexer = Lexer.new(src)
+    let out: Vec<Token> = []
+    let n: u64 = src.len()
+    loop {
+        lx.skip_ws_and_comments()?
+        if lx.pos >= n {
+            out.push(Token { kind: .Eof, text: "", int_val: 0i64, float_bits: 0u64, line: lx.line, col: lx.col })
+            break
+        }
+        let line: u32 = lx.line
+        let col: u32 = lx.col
+        let b: u8 = src[lx.pos]
+        if b == 34u8 || b == 39u8 {
+            out.push(lx.read_string(b)?)
+        } else if is_ident_start(b) {
+            let start: u64 = lx.pos
+            let _ = lx.advance()
+            while lx.pos < n && is_ident_cont(src[lx.pos]) {
+                let _ = lx.advance()
+            }
+            let text: str = std.bytes.to_str(src[start..lx.pos]) catch {
+                std.Malformed { .. } => fail .IdlSyntax { line, col, kind: .UnexpectedChar },
+            }
+            out.push(Token { kind: .Ident, text, int_val: 0i64, float_bits: 0u64, line, col })
+        } else if is_ascii_digit(b) || b == 45u8 || b == 43u8 || (b == 46u8 && lx.pos + 1u64 < n && is_ascii_digit(src[lx.pos + 1u64])) {
+            out.push(lx.read_number()?)
+        } else {
+            let _ = lx.advance()
+            let kind: TokKind = match b {
+                58u8 => .Colon,
+                44u8 => .Comma,
+                59u8 => .Semi,
+                61u8 => .Eq,
+                123u8 => .LBrace,
+                125u8 => .RBrace,
+                40u8 => .LParen,
+                41u8 => .RParen,
+                91u8 => .LBracket,
+                93u8 => .RBracket,
+                60u8 => .LAngle,
+                62u8 => .RAngle,
+                42u8 => .Star,
+                _ => fail .IdlSyntax { line, col, kind: .UnexpectedChar },
+            }
+            out.push(Token { kind, text: "", int_val: 0i64, float_bits: 0u64, line, col })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent parser
+// ---------------------------------------------------------------------------
+
+priv struct IdlParser {
+    priv toks: Vec<Token>
+    priv pos: u64
+}
+
+@inline(always)
+priv fn IdlParser.peek_kind(p: IdlParser) -> TokKind {
+    p.toks[p.pos].kind
+}
+
+@inline(always)
+priv fn IdlParser.peek_line(p: IdlParser) -> u32 {
+    p.toks[p.pos].line
+}
+
+@inline(always)
+priv fn IdlParser.peek_col(p: IdlParser) -> u32 {
+    p.toks[p.pos].col
+}
+
+@inline(always)
+priv fn IdlParser.is_kw(p: IdlParser, kw: str) -> bool {
+    p.toks[p.pos].kind == .Ident && p.toks[p.pos].text == kw
+}
+
+@inline(always)
+priv fn IdlParser.eat(mut p: IdlParser, kind: TokKind) -> bool {
+    if p.toks[p.pos].kind == kind {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+@inline(always)
+priv fn IdlParser.eat_kw(mut p: IdlParser, kw: str) -> bool {
+    if p.is_kw(kw) {
+        p.pos += 1u64
+        true
+    } else {
+        false
+    }
+}
+
+@inline(always)
+priv fn IdlParser.expect(mut p: IdlParser, kind: TokKind) fails { ThriftError } {
+    if p.toks[p.pos].kind != kind {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .ExpectedToken }
+    }
+    p.pos += 1u64
+}
+
+@inline(always)
+priv fn IdlParser.expect_ident(mut p: IdlParser) -> str fails { ThriftError } {
+    if p.toks[p.pos].kind != .Ident {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .ExpectedIdent }
+    }
+    let s: str = p.toks[p.pos].text.clone()
+    p.pos += 1u64
+    s
+}
+
+@inline(always)
+priv fn IdlParser.expect_str(mut p: IdlParser) -> str fails { ThriftError } {
+    if p.toks[p.pos].kind != .Str {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .ExpectedString }
+    }
+    let s: str = p.toks[p.pos].text.clone()
+    p.pos += 1u64
+    s
+}
+
+@inline(always)
+priv fn IdlParser.expect_int(mut p: IdlParser) -> i64 fails { ThriftError } {
+    if p.toks[p.pos].kind != .Int {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .ExpectedInt }
+    }
+    let v: i64 = p.toks[p.pos].int_val
+    p.pos += 1u64
+    v
+}
+
+@inline(always)
+priv fn IdlParser.skip_sep(mut p: IdlParser) {
+    while p.peek_kind() == .Comma || p.peek_kind() == .Semi {
+        p.pos += 1u64
+    }
+}
+
+/// Parse optional `( k1 = "v1", flag, ... )` annotation list.
+priv fn IdlParser.parse_annotations(mut p: IdlParser) -> Vec<IdlAnnotation> fails { ThriftError } {
+    let out: Vec<IdlAnnotation> = []
+    if !p.eat(.LParen) {
+        return out
+    }
+    while p.peek_kind() != .RParen {
+        if p.peek_kind() == .Eof {
+            fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+        }
+        let key: str = p.expect_ident()?
+        let value: str = if p.eat(.Eq) {
+            p.expect_str()?
+        } else {
+            "1"
+        }
+        out.push(IdlAnnotation { key, value })
+        let _ = p.eat(.Comma) || p.eat(.Semi)
+    }
+    p.expect(.RParen)?
+    out
+}
+
+/// Parse a `FieldType` (base type, container with optional `cpp_type`, or identifier) + trailing annotations.
+priv fn IdlParser.parse_type(mut p: IdlParser, depth: u32) -> IdlAnnotatedType fails { ThriftError } {
+    if depth == 0u32 {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .MaxDepthExceeded }
+    }
+    let next_depth: u32 = depth - 1u32
+    let name: str = p.expect_ident()?
+    let ty: IdlType = if name == "bool" {
+        .Bool
+    } else if name == "byte" {
+        .Byte
+    } else if name == "i8" {
+        .I8
+    } else if name == "i16" {
+        .I16
+    } else if name == "i32" {
+        .I32
+    } else if name == "i64" {
+        .I64
+    } else if name == "double" {
+        .Double
+    } else if name == "string" {
+        .String
+    } else if name == "binary" {
+        .Binary
+    } else if name == "slist" {
+        .Slist
+    } else if name == "uuid" {
+        .Uuid
+    } else if name == "list" {
+        let cpp_type: Option<str> = if p.eat_kw("cpp_type") {
+            .Some(p.expect_str()?)
+        } else {
+            .None
+        }
+        p.expect(.LAngle)?
+        let elem: IdlAnnotatedType = p.parse_type(next_depth)?
+        p.expect(.RAngle)?
+        let cpp_after: Option<str> = if cpp_type.is_none() && p.eat_kw("cpp_type") {
+            .Some(p.expect_str()?)
+        } else {
+            cpp_type
+        }
+        .List { elem: Box.new(move elem), cpp_type: move cpp_after }
+    } else if name == "set" {
+        let cpp_type: Option<str> = if p.eat_kw("cpp_type") {
+            .Some(p.expect_str()?)
+        } else {
+            .None
+        }
+        p.expect(.LAngle)?
+        let elem: IdlAnnotatedType = p.parse_type(next_depth)?
+        p.expect(.RAngle)?
+        .Set { elem: Box.new(move elem), cpp_type: move cpp_type }
+    } else if name == "map" {
+        let cpp_type: Option<str> = if p.eat_kw("cpp_type") {
+            .Some(p.expect_str()?)
+        } else {
+            .None
+        }
+        p.expect(.LAngle)?
+        let key: IdlAnnotatedType = p.parse_type(next_depth)?
+        p.expect(.Comma)?
+        let value: IdlAnnotatedType = p.parse_type(next_depth)?
+        p.expect(.RAngle)?
+        .Map { key: Box.new(move key), value: Box.new(move value), cpp_type: move cpp_type }
+    } else {
+        .Ident(name)
+    }
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    IdlAnnotatedType { ty: move ty, annotations: move annotations }
+}
+
+/// Parse a `ConstValue` literal (int, float, bool, string, ident, list, map).
+priv fn IdlParser.parse_const_value(mut p: IdlParser, depth: u32) -> IdlConstValue fails { ThriftError } {
+    if depth == 0u32 {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .MaxDepthExceeded }
+    }
+    let next_depth: u32 = depth - 1u32
+    let k: TokKind = p.peek_kind()
+    match k {
+        .Int => {
+            let v: i64 = p.toks[p.pos].int_val
+            p.pos += 1u64
+            .Int(v)
+        },
+        .Float => {
+            let bits: u64 = p.toks[p.pos].float_bits
+            p.pos += 1u64
+            .DoubleBits(bits)
+        },
+        .Str => {
+            let s: str = p.toks[p.pos].text.clone()
+            p.pos += 1u64
+            .String(s)
+        },
+        .Ident => {
+            let s: str = p.toks[p.pos].text.clone()
+            p.pos += 1u64
+            if s == "true" {
+                .Bool(true)
+            } else if s == "false" {
+                .Bool(false)
+            } else {
+                .Ident(s)
+            }
+        },
+        .LBracket => {
+            p.pos += 1u64
+            let items: Vec<IdlConstValue> = []
+            while p.peek_kind() != .RBracket {
+                if p.peek_kind() == .Eof {
+                    fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+                }
+                items.push(p.parse_const_value(next_depth)?)
+                let _ = p.eat(.Comma) || p.eat(.Semi)
+            }
+            p.expect(.RBracket)?
+            .List(move items)
+        },
+        .LBrace => {
+            p.pos += 1u64
+            let entries: Vec<IdlConstMapEntry> = []
+            while p.peek_kind() != .RBrace {
+                if p.peek_kind() == .Eof {
+                    fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+                }
+                let key: IdlConstValue = p.parse_const_value(next_depth)?
+                p.expect(.Colon)?
+                let val: IdlConstValue = p.parse_const_value(next_depth)?
+                entries.push(IdlConstMapEntry { key: move key, value: move val })
+                let _ = p.eat(.Comma) || p.eat(.Semi)
+            }
+            p.expect(.RBrace)?
+            .Map(move entries)
+        },
+        _ => fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedToken },
+    }
+}
+
+/// Parse a single struct/union/exception/param/throws field.
+priv fn IdlParser.parse_field(mut p: IdlParser, depth: u32) -> IdlField fails { ThriftError } {
+    if depth == 0u32 {
+        fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .MaxDepthExceeded }
+    }
+    let next_depth: u32 = depth - 1u32
+    let id: Option<i16> = if p.peek_kind() == .Int {
+        let line: u32 = p.peek_line()
+        let col: u32 = p.peek_col()
+        let raw_id: i64 = p.expect_int()?
+        p.expect(.Colon)?
+        if raw_id < -32768i64 || raw_id > 32767i64 {
+            fail .IdlSyntax { line, col, kind: .InvalidNumber }
+        }
+        .Some(raw_id.to_i16())
+    } else {
+        .None
+    }
+    let req: FieldReq = if p.eat_kw("required") {
+        .Required
+    } else if p.eat_kw("optional") {
+        .Optional
+    } else {
+        .Default
+    }
+    let field_type: IdlAnnotatedType = p.parse_type(next_depth)?
+    let name: str = p.expect_ident()?
+    let default_value: Option<IdlConstValue> = if p.eat(.Eq) {
+        .Some(p.parse_const_value(next_depth)?)
+    } else {
+        .None
+    }
+    // Optional legacy XSD field options
+    let _ = p.eat_kw("xsd_optional")
+    let _ = p.eat_kw("xsd_nillable")
+    if p.eat_kw("xsd_attrs") {
+        p.expect(.LBrace)?
+        while p.peek_kind() != .RBrace {
+            if p.peek_kind() == .Eof {
+                fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+            }
+            let _ = p.parse_field(next_depth)?
+        }
+        p.expect(.RBrace)?
+    }
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    let _ = p.eat(.Comma) || p.eat(.Semi)
+    IdlField {
+        id,
+        requiredness: req,
+        field_type: move field_type,
+        name,
+        default_value: move default_value,
+        annotations: move annotations,
+    }
+}
+
+priv fn IdlParser.parse_field_list(mut p: IdlParser, close: TokKind, depth: u32) -> Vec<IdlField> fails { ThriftError } {
+    let fields: Vec<IdlField> = []
+    while p.peek_kind() != close {
+        if p.peek_kind() == .Eof {
+            fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+        }
+        fields.push(p.parse_field(depth)?)
+    }
+    p.expect(close)?
+    fields
+}
+
+priv fn IdlParser.parse_enum(mut p: IdlParser) -> IdlEnumDef fails { ThriftError } {
+    let name: str = p.expect_ident()?
+    p.expect(.LBrace)?
+    let values: Vec<IdlEnumValue> = []
+    let next_val: i32 = 0i32
+    while p.peek_kind() != .RBrace {
+        if p.peek_kind() == .Eof {
+            fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+        }
+        let item_name: str = p.expect_ident()?
+        let explicit_value: Option<i32> = if p.eat(.Eq) {
+            let line: u32 = p.peek_line()
+            let col: u32 = p.peek_col()
+            let raw: i64 = p.expect_int()?
+            if raw < -2147483648i64 || raw > 2147483647i64 {
+                fail .IdlSyntax { line, col, kind: .InvalidNumber }
+            }
+            let iv: i32 = raw.to_i32()
+            next_val = iv
+            .Some(iv)
+        } else {
+            .None
+        }
+        let resolved: i32 = next_val
+        next_val = if resolved < 2147483647i32 { resolved + 1i32 } else { resolved }
+        let item_anns: Vec<IdlAnnotation> = p.parse_annotations()?
+        let _ = p.eat(.Comma) || p.eat(.Semi)
+        values.push(IdlEnumValue {
+            name: item_name,
+            explicit_value,
+            value: resolved,
+            annotations: move item_anns,
+        })
+    }
+    p.expect(.RBrace)?
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    p.skip_sep()
+    IdlEnumDef { name, values: move values, annotations: move annotations }
+}
+
+priv fn IdlParser.parse_senum(mut p: IdlParser) -> IdlSenumDef fails { ThriftError } {
+    let name: str = p.expect_ident()?
+    p.expect(.LBrace)?
+    let values: Vec<str> = []
+    while p.peek_kind() != .RBrace {
+        if p.peek_kind() == .Eof {
+            fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+        }
+        values.push(p.expect_str()?)
+        let _ = p.eat(.Comma) || p.eat(.Semi)
+    }
+    p.expect(.RBrace)?
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    p.skip_sep()
+    IdlSenumDef { name, values: move values, annotations: move annotations }
+}
+
+priv fn IdlParser.parse_struct(mut p: IdlParser, kind: StructKind) -> IdlStructDef fails { ThriftError } {
+    let name: str = p.expect_ident()?
+    let _ = p.eat_kw("xsd_all")
+    p.expect(.LBrace)?
+    let fields: Vec<IdlField> = p.parse_field_list(.RBrace, MAX_IDL_DEPTH)?
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    p.skip_sep()
+    IdlStructDef { kind, name, fields: move fields, annotations: move annotations }
+}
+
+priv fn IdlParser.parse_function(mut p: IdlParser) -> IdlFunction fails { ThriftError } {
+    let oneway: bool = p.eat_kw("oneway") || p.eat_kw("async")
+    let return_type: Option<IdlAnnotatedType> = if p.eat_kw("void") {
+        .None
+    } else {
+        .Some(p.parse_type(MAX_IDL_DEPTH)?)
+    }
+    let name: str = p.expect_ident()?
+    p.expect(.LParen)?
+    let params: Vec<IdlField> = p.parse_field_list(.RParen, MAX_IDL_DEPTH)?
+    let throws: Vec<IdlField> = if p.eat_kw("throws") {
+        p.expect(.LParen)?
+        p.parse_field_list(.RParen, MAX_IDL_DEPTH)?
+    } else {
+        []
+    }
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    let _ = p.eat(.Comma) || p.eat(.Semi)
+    IdlFunction {
+        oneway,
+        return_type: move return_type,
+        name,
+        params: move params,
+        throws: move throws,
+        annotations: move annotations,
+    }
+}
+
+priv fn IdlParser.parse_service(mut p: IdlParser) -> IdlServiceDef fails { ThriftError } {
+    let name: str = p.expect_ident()?
+    let extends_name: Option<str> = if p.eat_kw("extends") {
+        .Some(p.expect_ident()?)
+    } else {
+        .None
+    }
+    p.expect(.LBrace)?
+    let functions: Vec<IdlFunction> = []
+    while p.peek_kind() != .RBrace {
+        if p.peek_kind() == .Eof {
+            fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedEof }
+        }
+        functions.push(p.parse_function()?)
+    }
+    p.expect(.RBrace)?
+    let annotations: Vec<IdlAnnotation> = p.parse_annotations()?
+    p.skip_sep()
+    IdlServiceDef {
+        name,
+        extends_name: move extends_name,
+        functions: move functions,
+        annotations: move annotations,
+    }
+}
+
+/// Parse a `.thrift` IDL source string into an `IdlDocument` AST.
+pub fn parse_idl(source: str) -> IdlDocument fails { ThriftError } {
+    let bytes: [u8] = source
+    parse_idl_bytes(bytes)?
+}
+
+/// Parse a `.thrift` IDL byte slice (UTF-8) into an `IdlDocument` AST.
+pub fn parse_idl_bytes(source: [u8]) -> IdlDocument fails { ThriftError } {
+    std.bytes.validate_utf8(source) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    let toks: Vec<Token> = tokenize_idl(source)?
+    let p: IdlParser = IdlParser { toks: move toks, pos: 0u64 }
+    let headers: Vec<IdlHeader> = []
+    let definitions: Vec<IdlDefinition> = []
+    while p.peek_kind() != .Eof {
+        if p.eat_kw("include") {
+            let path: str = p.expect_str()?
+            p.skip_sep()
+            headers.push(.Include(path))
+        } else if p.eat_kw("cpp_include") {
+            let path: str = p.expect_str()?
+            p.skip_sep()
+            headers.push(.CppInclude(path))
+        } else if p.eat_kw("namespace") {
+            if p.eat(.Star) {
+                let ns_name: str = if p.peek_kind() == .Str { p.expect_str()? } else { p.expect_ident()? }
+                p.skip_sep()
+                headers.push(.Namespace { scope: "*", name: ns_name, annotations: [] })
+            } else {
+                let scope: str = p.expect_ident()?
+                let ns_name: str = if p.peek_kind() == .Str { p.expect_str()? } else { p.expect_ident()? }
+                let anns: Vec<IdlAnnotation> = p.parse_annotations()?
+                p.skip_sep()
+                headers.push(.Namespace { scope, name: ns_name, annotations: move anns })
+            }
+        } else if p.eat_kw("php_namespace") {
+            let ns_name: str = p.expect_ident()?
+            p.skip_sep()
+            headers.push(.Namespace { scope: "php", name: ns_name, annotations: [] })
+        } else if p.eat_kw("xsd_namespace") {
+            let ns_name: str = p.expect_str()?
+            p.skip_sep()
+            headers.push(.Namespace { scope: "xsd", name: ns_name, annotations: [] })
+        } else if p.eat_kw("const") {
+            let field_type: IdlAnnotatedType = p.parse_type(MAX_IDL_DEPTH)?
+            let name: str = p.expect_ident()?
+            p.expect(.Eq)?
+            let val: IdlConstValue = p.parse_const_value(MAX_IDL_DEPTH)?
+            p.skip_sep()
+            definitions.push(.Const(IdlConstDef { field_type: move field_type, name, value: move val }))
+        } else if p.eat_kw("typedef") {
+            let target: IdlAnnotatedType = p.parse_type(MAX_IDL_DEPTH)?
+            let name: str = p.expect_ident()?
+            let anns: Vec<IdlAnnotation> = p.parse_annotations()?
+            p.skip_sep()
+            definitions.push(.Typedef(IdlTypedefDef { target: move target, name, annotations: move anns }))
+        } else if p.eat_kw("enum") {
+            let def: IdlEnumDef = p.parse_enum()?
+            definitions.push(.Enum(move def))
+        } else if p.eat_kw("senum") {
+            let def: IdlSenumDef = p.parse_senum()?
+            definitions.push(.Senum(move def))
+        } else if p.eat_kw("struct") {
+            let def: IdlStructDef = p.parse_struct(.Struct)?
+            definitions.push(.Struct(move def))
+        } else if p.eat_kw("union") {
+            let def: IdlStructDef = p.parse_struct(.Union)?
+            definitions.push(.Struct(move def))
+        } else if p.eat_kw("exception") {
+            let def: IdlStructDef = p.parse_struct(.Exception)?
+            definitions.push(.Struct(move def))
+        } else if p.eat_kw("service") {
+            let def: IdlServiceDef = p.parse_service()?
+            definitions.push(.Service(move def))
+        } else {
+            fail .IdlSyntax { line: p.peek_line(), col: p.peek_col(), kind: .UnexpectedToken }
+        }
+    }
+    IdlDocument { headers: move headers, definitions: move definitions }
+}

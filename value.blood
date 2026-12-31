@@ -1,0 +1,931 @@
+/// Dynamic `ThriftValue`, `ThriftMessage`, `ApplicationException` (`TApplicationException`),
+/// and direct zero-AST streaming transcoding between Binary Protocol and Compact Protocol.
+namespace thrift_wire
+
+/// Pre-allocation ceiling for wire-declared collection sizes (matches Apache Thrift `MAX_PREALLOC_SIZE`).
+priv const MAX_PREALLOC: u64 = 1024u64
+
+@inline(always)
+priv fn prealloc_cap(size: u32) -> u64 {
+    let n: u64 = size.to_u64()
+    if n > MAX_PREALLOC { MAX_PREALLOC } else { n }
+}
+
+// ---------------------------------------------------------------------------
+// TApplicationException (types 0..=10, matching Apache Thrift official enum)
+// ---------------------------------------------------------------------------
+
+/// Official Apache Thrift `TApplicationException` type codes (`0..=10`).
+@derive(Copy, Eq, Show)
+pub enum ApplicationExceptionType {
+    Unknown
+    UnknownMethod
+    InvalidMessageType
+    WrongMethodName
+    BadSequenceId
+    MissingResult
+    InternalError
+    ProtocolError
+    InvalidTransform
+    InvalidProtocol
+    UnsupportedClientType
+}
+
+/// Convert `ApplicationExceptionType` to its wire `i32` code (`0..=10`).
+@inline(always)
+pub fn ApplicationExceptionType.to_i32(k: ApplicationExceptionType) -> i32 {
+    match k {
+        .Unknown => 0i32,
+        .UnknownMethod => 1i32,
+        .InvalidMessageType => 2i32,
+        .WrongMethodName => 3i32,
+        .BadSequenceId => 4i32,
+        .MissingResult => 5i32,
+        .InternalError => 6i32,
+        .ProtocolError => 7i32,
+        .InvalidTransform => 8i32,
+        .InvalidProtocol => 9i32,
+        .UnsupportedClientType => 10i32,
+    }
+}
+
+/// Convert a wire `i32` code to `ApplicationExceptionType` (unrecognized codes map to `.Unknown`,
+/// matching Apache Thrift `ApplicationError::read_application_error_from_in_protocol`).
+@inline(always)
+pub fn ApplicationExceptionType.from_i32(raw: i32) -> ApplicationExceptionType {
+    match raw {
+        0i32 => .Unknown,
+        1i32 => .UnknownMethod,
+        2i32 => .InvalidMessageType,
+        3i32 => .WrongMethodName,
+        4i32 => .BadSequenceId,
+        5i32 => .MissingResult,
+        6i32 => .InternalError,
+        7i32 => .ProtocolError,
+        8i32 => .InvalidTransform,
+        9i32 => .InvalidProtocol,
+        10i32 => .UnsupportedClientType,
+        _ => .Unknown,
+    }
+}
+
+/// Strict conversion from wire `i32` (`0..=10`), returning `.None` for unknown codes.
+@inline(always)
+pub fn ApplicationExceptionType.try_from_i32(raw: i32) -> Option<ApplicationExceptionType> {
+    if raw < 0i32 || raw > 10i32 {
+        .None
+    } else {
+        .Some(ApplicationExceptionType.from_i32(raw))
+    }
+}
+
+/// Wire representation of Apache Thrift `TApplicationException`
+/// (struct field 1 = `string message`, field 2 = `i32 type`).
+@derive(Eq, Show)
+pub struct ApplicationException {
+    pub message: str
+    pub kind: ApplicationExceptionType
+}
+
+/// Create a new `ApplicationException`.
+pub fn ApplicationException.new(kind: ApplicationExceptionType, message: str) -> ApplicationException {
+    ApplicationException { message: message.clone(), kind }
+}
+
+/// Decode `TApplicationException` from a `BinaryReader` (skips unknown fields).
+pub fn ApplicationException.read_binary(mut r: BinaryReader) -> ApplicationException fails { ThriftError } {
+    let message: str = ""
+    let kind: ApplicationExceptionType = .Unknown
+    r.read_struct_begin()?
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.field_type == .Stop {
+            break
+        }
+        if fh.id == 1i16 && fh.field_type == .String {
+            message = r.read_string()?
+        } else if fh.id == 2i16 && fh.field_type == .I32 {
+            kind = ApplicationExceptionType.from_i32(r.read_i32()?)
+        } else {
+            r.skip_field(fh.field_type)?
+        }
+        r.read_field_end()
+    }
+    r.read_struct_end()?
+    ApplicationException { message, kind }
+}
+
+/// Encode `TApplicationException` to a `BinaryWriter`.
+pub fn ApplicationException.write_binary(
+    e: ApplicationException,
+    mut w: BinaryWriter,
+) fails { ThriftError } {
+    w.write_struct_begin()?
+    w.write_field_begin(.String, 1i16)
+    w.write_string(e.message)?
+    w.write_field_end()
+    w.write_field_begin(.I32, 2i16)
+    w.write_i32(e.kind.to_i32())
+    w.write_field_end()
+    w.write_field_stop()
+    w.write_struct_end()?
+}
+
+/// Decode `TApplicationException` from a `CompactReader` (skips unknown fields).
+pub fn ApplicationException.read_compact(mut r: CompactReader) -> ApplicationException fails { ThriftError } {
+    let message: str = ""
+    let kind: ApplicationExceptionType = .Unknown
+    r.read_struct_begin()?
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.field_type == .Stop {
+            break
+        }
+        if fh.id == 1i16 && fh.field_type == .String {
+            message = r.read_string()?
+        } else if fh.id == 2i16 && fh.field_type == .I32 {
+            kind = ApplicationExceptionType.from_i32(r.read_i32()?)
+        } else {
+            r.skip_field(fh.field_type)?
+        }
+        r.read_field_end()
+    }
+    r.read_struct_end()?
+    ApplicationException { message, kind }
+}
+
+/// Encode `TApplicationException` to a `CompactWriter`.
+pub fn ApplicationException.write_compact(
+    e: ApplicationException,
+    mut w: CompactWriter,
+) fails { ThriftError } {
+    w.write_struct_begin()?
+    w.write_field_begin(.String, 1i16)?
+    w.write_string(e.message)?
+    w.write_field_end()?
+    w.write_field_begin(.I32, 2i16)?
+    w.write_i32(e.kind.to_i32())
+    w.write_field_end()?
+    w.write_field_stop()?
+    w.write_struct_end()?
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic ThriftValue, ThriftField, ThriftMapEntry, ThriftMessage
+// ---------------------------------------------------------------------------
+
+/// A field inside a dynamic `ThriftValue.Struct`.
+@derive(Eq, Show)
+pub struct ThriftField {
+    pub id: i16
+    pub value: ThriftValue
+}
+
+/// Construct a `ThriftField`.
+pub fn ThriftField.new(id: i16, move value: ThriftValue) -> ThriftField {
+    ThriftField { id, value: move value }
+}
+
+/// A key-value pair inside a dynamic `ThriftValue.Map`.
+@derive(Eq, Show)
+pub struct ThriftMapEntry {
+    pub key: ThriftValue
+    pub value: ThriftValue
+}
+
+/// Construct a `ThriftMapEntry`.
+pub fn ThriftMapEntry.new(move key: ThriftValue, move value: ThriftValue) -> ThriftMapEntry {
+    ThriftMapEntry { key: move key, value: move value }
+}
+
+/// Lossless dynamic Thrift wire value covering every Binary and Compact type.
+/// Doubles are stored as exact IEEE-754 `u64` bits (`DoubleBits`) so `@derive(Eq, Show)`
+/// works across `-0.0` and NaN bit patterns.
+@derive(Eq, Show)
+pub enum ThriftValue {
+    Bool(bool)
+    I8(i8)
+    I16(i16)
+    I32(i32)
+    I64(i64)
+    DoubleBits(u64)
+    Binary(Vec<u8>)
+    String(str)
+    Uuid(Uuid)
+    Struct(Vec<ThriftField>)
+    List { pub elem_type: TType, pub items: Vec<ThriftValue> }
+    Set { pub elem_type: TType, pub items: Vec<ThriftValue> }
+    Map { pub key_type: TType, pub value_type: TType, pub entries: Vec<ThriftMapEntry> }
+}
+
+/// Construct a `ThriftValue.DoubleBits` from an `f64`.
+@inline(always)
+pub fn ThriftValue.double(v: f64) -> ThriftValue {
+    .DoubleBits(std.f64.to_bits(v))
+}
+
+/// Extract an `f64` if this value is `.DoubleBits`.
+@inline(always)
+pub fn ThriftValue.as_double(v: ThriftValue) -> Option<f64> {
+    match v {
+        .DoubleBits(bits) => .Some(std.f64.from_bits(bits)),
+        _ => .None,
+    }
+}
+
+/// Decode this value as UTF-8 text if it is `.String` or valid-UTF-8 `.Binary`.
+pub fn ThriftValue.as_str(v: ThriftValue) -> Option<str> {
+    match v {
+        .String(s) => .Some(s.clone()),
+        .Binary(b) => {
+            let s: str = std.bytes.to_str(b.view_of()) catch {
+                std.Malformed { .. } => return .None,
+            }
+            .Some(s)
+        },
+        _ => .None,
+    }
+}
+
+/// Wire `TType` corresponding to a dynamic `ThriftValue`.
+@inline(always)
+pub fn ThriftValue.wire_type(v: ThriftValue) -> TType {
+    match v {
+        .Bool(_) => .Bool,
+        .I8(_) => .I8,
+        .I16(_) => .I16,
+        .I32(_) => .I32,
+        .I64(_) => .I64,
+        .DoubleBits(_) => .Double,
+        .Binary(_) | .String(_) => .String,
+        .Uuid(_) => .Uuid,
+        .Struct(_) => .Struct,
+        .List { .. } => .List,
+        .Set { .. } => .Set,
+        .Map { .. } => .Map,
+    }
+}
+
+/// Dynamic Thrift RPC message (header + body struct fields).
+@derive(Eq, Show)
+pub struct ThriftMessage {
+    pub name: str
+    pub msg_type: MessageType
+    pub seq_id: i32
+    pub fields: Vec<ThriftField>
+}
+
+/// Construct a `ThriftMessage`.
+pub fn ThriftMessage.new(
+    name: str,
+    msg_type: MessageType,
+    seq_id: i32,
+    move fields: Vec<ThriftField>,
+) -> ThriftMessage {
+    ThriftMessage {
+        name: name.clone(),
+        msg_type,
+        seq_id,
+        fields: move fields,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Binary encode / decode
+// ---------------------------------------------------------------------------
+
+/// Decode a dynamic `ThriftValue` of known wire type `ty` from a `BinaryReader`.
+pub fn decode_value_binary(
+    mut r: BinaryReader,
+    ty: TType,
+    max_depth: u32,
+) -> ThriftValue fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    let next_depth: u32 = max_depth - 1u32
+    match ty {
+        .Bool => .Bool(r.read_bool()?),
+        .I8 => .I8(r.read_i8()?),
+        .I16 => .I16(r.read_i16()?),
+        .I32 => .I32(r.read_i32()?),
+        .I64 => .I64(r.read_i64()?),
+        .Double => .DoubleBits(std.f64.to_bits(r.read_double()?)),
+        .String => .Binary(r.read_bytes()?),
+        .Uuid => .Uuid(r.read_uuid()?),
+        .Struct => {
+            let fields: Vec<ThriftField> = decode_struct_binary(mut r, next_depth)?
+            .Struct(move fields)
+        },
+        .List => {
+            let lh: ListHeader = r.read_list_begin()?
+            let items: Vec<ThriftValue> = Vec.with_capacity<ThriftValue>(prealloc_cap(lh.size))
+            let i: u32 = 0u32
+            while i < lh.size {
+                items.push(decode_value_binary(mut r, lh.elem_type, next_depth)?)
+                i += 1u32
+            }
+            r.read_list_end()
+            .List { elem_type: lh.elem_type, items: move items }
+        },
+        .Set => {
+            let sh: SetHeader = r.read_set_begin()?
+            let items: Vec<ThriftValue> = Vec.with_capacity<ThriftValue>(prealloc_cap(sh.size))
+            let i: u32 = 0u32
+            while i < sh.size {
+                items.push(decode_value_binary(mut r, sh.elem_type, next_depth)?)
+                i += 1u32
+            }
+            r.read_set_end()
+            .Set { elem_type: sh.elem_type, items: move items }
+        },
+        .Map => {
+            let mh: MapHeader = r.read_map_begin()?
+            let entries: Vec<ThriftMapEntry> = Vec.with_capacity<ThriftMapEntry>(prealloc_cap(mh.size))
+            let i: u32 = 0u32
+            while i < mh.size {
+                let k: ThriftValue = decode_value_binary(mut r, mh.key_type, next_depth)?
+                let v: ThriftValue = decode_value_binary(mut r, mh.value_type, next_depth)?
+                entries.push(ThriftMapEntry { key: move k, value: move v })
+                i += 1u32
+            }
+            r.read_map_end()
+            .Map { key_type: mh.key_type, value_type: mh.value_type, entries: move entries }
+        },
+        other => fail .InvalidFieldType { raw: other.to_binary_u8() },
+    }
+}
+
+/// Decode a dynamic struct body from a `BinaryReader`.
+pub fn decode_struct_binary(
+    mut r: BinaryReader,
+    max_depth: u32,
+) -> Vec<ThriftField> fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    r.read_struct_begin()?
+    let fields: Vec<ThriftField> = []
+    let next_depth: u32 = max_depth - 1u32
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.field_type == .Stop {
+            break
+        }
+        let val: ThriftValue = decode_value_binary(mut r, fh.field_type, next_depth)?
+        r.read_field_end()
+        fields.push(ThriftField { id: fh.id, value: move val })
+    }
+    r.read_struct_end()?
+    fields
+}
+
+/// Decode a complete RPC `ThriftMessage` from a `BinaryReader`.
+pub fn decode_message_binary(mut r: BinaryReader) -> ThriftMessage fails { ThriftError } {
+    let hdr: MessageHeader = r.read_message_begin()?
+    let d: u32 = if r.limits().max_depth == 0u32 { DEFAULT_MAX_DEPTH } else { r.limits().max_depth }
+    let fields: Vec<ThriftField> = decode_struct_binary(mut r, d)?
+    r.read_message_end()
+    ThriftMessage {
+        name: hdr.name,
+        msg_type: hdr.msg_type,
+        seq_id: hdr.seq_id,
+        fields: move fields,
+    }
+}
+
+/// Encode a dynamic `ThriftValue` to a `BinaryWriter`.
+pub fn encode_value_binary(
+    val: ThriftValue,
+    mut w: BinaryWriter,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    let next_depth: u32 = max_depth - 1u32
+    match val {
+        .Bool(b) => w.write_bool(b),
+        .I8(v) => w.write_i8(v),
+        .I16(v) => w.write_i16(v),
+        .I32(v) => w.write_i32(v),
+        .I64(v) => w.write_i64(v),
+        .DoubleBits(bits) => w.write_double(std.f64.from_bits(bits)),
+        .Binary(b) => w.write_bytes(b.view_of())?,
+        .String(s) => w.write_string(s)?,
+        .Uuid(u) => w.write_uuid(u),
+        .Struct(fields) => encode_struct_binary(fields, mut w, next_depth)?,
+        .List { elem_type, items } => {
+            if items.len() > 0x7FFF_FFFFu64 {
+                fail .SizeLimit { size: items.len(), limit: 0x7FFF_FFFFu64 }
+            }
+            w.write_list_begin(elem_type, items.len().to_u32())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].wire_type() != elem_type {
+                    fail .TypeMismatch
+                }
+                encode_value_binary(items[i], mut w, next_depth)?
+                i += 1u64
+            }
+            w.write_list_end()
+        },
+        .Set { elem_type, items } => {
+            if items.len() > 0x7FFF_FFFFu64 {
+                fail .SizeLimit { size: items.len(), limit: 0x7FFF_FFFFu64 }
+            }
+            w.write_set_begin(elem_type, items.len().to_u32())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].wire_type() != elem_type {
+                    fail .TypeMismatch
+                }
+                encode_value_binary(items[i], mut w, next_depth)?
+                i += 1u64
+            }
+            w.write_set_end()
+        },
+        .Map { key_type, value_type, entries } => {
+            if entries.len() > 0x7FFF_FFFFu64 {
+                fail .SizeLimit { size: entries.len(), limit: 0x7FFF_FFFFu64 }
+            }
+            w.write_map_begin(key_type, value_type, entries.len().to_u32())?
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if entries[i].key.wire_type() != key_type || entries[i].value.wire_type() != value_type {
+                    fail .TypeMismatch
+                }
+                encode_value_binary(entries[i].key, mut w, next_depth)?
+                encode_value_binary(entries[i].value, mut w, next_depth)?
+                i += 1u64
+            }
+            w.write_map_end()
+        },
+    }
+}
+
+/// Encode a slice/vector of dynamic struct fields to a `BinaryWriter`.
+pub fn encode_struct_binary(
+    fields: [ThriftField],
+    mut w: BinaryWriter,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    w.write_struct_begin()?
+    let next_depth: u32 = max_depth - 1u32
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let wt: TType = fields[i].value.wire_type()
+        w.write_field_begin(wt, fields[i].id)
+        encode_value_binary(fields[i].value, mut w, next_depth)?
+        w.write_field_end()
+        i += 1u64
+    }
+    w.write_field_stop()
+    w.write_struct_end()?
+}
+
+/// Encode a complete dynamic `ThriftMessage` to a `BinaryWriter`.
+pub fn encode_message_binary(msg: ThriftMessage, mut w: BinaryWriter) fails { ThriftError } {
+    w.write_message_begin(msg.name, msg.msg_type, msg.seq_id)?
+    encode_struct_binary(msg.fields.view_of(), mut w, DEFAULT_MAX_DEPTH)?
+    w.write_message_end()
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Compact encode / decode
+// ---------------------------------------------------------------------------
+
+/// Decode a dynamic `ThriftValue` of known wire type `ty` from a `CompactReader`.
+pub fn decode_value_compact(
+    mut r: CompactReader,
+    ty: TType,
+    max_depth: u32,
+) -> ThriftValue fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    let next_depth: u32 = max_depth - 1u32
+    match ty {
+        .Bool => .Bool(r.read_bool()?),
+        .I8 => .I8(r.read_i8()?),
+        .I16 => .I16(r.read_i16()?),
+        .I32 => .I32(r.read_i32()?),
+        .I64 => .I64(r.read_i64()?),
+        .Double => .DoubleBits(std.f64.to_bits(r.read_double()?)),
+        .String => .Binary(r.read_bytes()?),
+        .Uuid => .Uuid(r.read_uuid()?),
+        .Struct => {
+            let fields: Vec<ThriftField> = decode_struct_compact(mut r, next_depth)?
+            .Struct(move fields)
+        },
+        .List => {
+            let lh: ListHeader = r.read_list_begin()?
+            let items: Vec<ThriftValue> = Vec.with_capacity<ThriftValue>(prealloc_cap(lh.size))
+            let i: u32 = 0u32
+            while i < lh.size {
+                items.push(decode_value_compact(mut r, lh.elem_type, next_depth)?)
+                i += 1u32
+            }
+            r.read_list_end()
+            .List { elem_type: lh.elem_type, items: move items }
+        },
+        .Set => {
+            let sh: SetHeader = r.read_set_begin()?
+            let items: Vec<ThriftValue> = Vec.with_capacity<ThriftValue>(prealloc_cap(sh.size))
+            let i: u32 = 0u32
+            while i < sh.size {
+                items.push(decode_value_compact(mut r, sh.elem_type, next_depth)?)
+                i += 1u32
+            }
+            r.read_set_end()
+            .Set { elem_type: sh.elem_type, items: move items }
+        },
+        .Map => {
+            let mh: MapHeader = r.read_map_begin()?
+            let entries: Vec<ThriftMapEntry> = Vec.with_capacity<ThriftMapEntry>(prealloc_cap(mh.size))
+            let i: u32 = 0u32
+            while i < mh.size {
+                let k: ThriftValue = decode_value_compact(mut r, mh.key_type, next_depth)?
+                let v: ThriftValue = decode_value_compact(mut r, mh.value_type, next_depth)?
+                entries.push(ThriftMapEntry { key: move k, value: move v })
+                i += 1u32
+            }
+            r.read_map_end()
+            .Map { key_type: mh.key_type, value_type: mh.value_type, entries: move entries }
+        },
+        other => fail .InvalidFieldType { raw: other.to_binary_u8() },
+    }
+}
+
+/// Decode a dynamic struct body from a `CompactReader`.
+pub fn decode_struct_compact(
+    mut r: CompactReader,
+    max_depth: u32,
+) -> Vec<ThriftField> fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    r.read_struct_begin()?
+    let fields: Vec<ThriftField> = []
+    let next_depth: u32 = max_depth - 1u32
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.field_type == .Stop {
+            break
+        }
+        let val: ThriftValue = decode_value_compact(mut r, fh.field_type, next_depth)?
+        r.read_field_end()
+        fields.push(ThriftField { id: fh.id, value: move val })
+    }
+    r.read_struct_end()?
+    fields
+}
+
+/// Decode a complete RPC `ThriftMessage` from a `CompactReader`.
+pub fn decode_message_compact(mut r: CompactReader) -> ThriftMessage fails { ThriftError } {
+    let hdr: MessageHeader = r.read_message_begin()?
+    let d: u32 = if r.limits().max_depth == 0u32 { DEFAULT_MAX_DEPTH } else { r.limits().max_depth }
+    let fields: Vec<ThriftField> = decode_struct_compact(mut r, d)?
+    r.read_message_end()
+    ThriftMessage {
+        name: hdr.name,
+        msg_type: hdr.msg_type,
+        seq_id: hdr.seq_id,
+        fields: move fields,
+    }
+}
+
+/// Encode a dynamic `ThriftValue` to a `CompactWriter`.
+pub fn encode_value_compact(
+    val: ThriftValue,
+    mut w: CompactWriter,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    let next_depth: u32 = max_depth - 1u32
+    match val {
+        .Bool(b) => w.write_bool(b),
+        .I8(v) => w.write_i8(v),
+        .I16(v) => w.write_i16(v),
+        .I32(v) => w.write_i32(v),
+        .I64(v) => w.write_i64(v),
+        .DoubleBits(bits) => w.write_double(std.f64.from_bits(bits)),
+        .Binary(b) => w.write_bytes(b.view_of())?,
+        .String(s) => w.write_string(s)?,
+        .Uuid(u) => w.write_uuid(u),
+        .Struct(fields) => encode_struct_compact(fields, mut w, next_depth)?,
+        .List { elem_type, items } => {
+            if items.len() > 0x7FFF_FFFFu64 {
+                fail .SizeLimit { size: items.len(), limit: 0x7FFF_FFFFu64 }
+            }
+            w.write_list_begin(elem_type, items.len().to_u32())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].wire_type() != elem_type {
+                    fail .TypeMismatch
+                }
+                encode_value_compact(items[i], mut w, next_depth)?
+                i += 1u64
+            }
+            w.write_list_end()
+        },
+        .Set { elem_type, items } => {
+            if items.len() > 0x7FFF_FFFFu64 {
+                fail .SizeLimit { size: items.len(), limit: 0x7FFF_FFFFu64 }
+            }
+            w.write_set_begin(elem_type, items.len().to_u32())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                if items[i].wire_type() != elem_type {
+                    fail .TypeMismatch
+                }
+                encode_value_compact(items[i], mut w, next_depth)?
+                i += 1u64
+            }
+            w.write_set_end()
+        },
+        .Map { key_type, value_type, entries } => {
+            if entries.len() > 0x7FFF_FFFFu64 {
+                fail .SizeLimit { size: entries.len(), limit: 0x7FFF_FFFFu64 }
+            }
+            w.write_map_begin(key_type, value_type, entries.len().to_u32())?
+            let i: u64 = 0u64
+            while i < entries.len() {
+                if entries[i].key.wire_type() != key_type || entries[i].value.wire_type() != value_type {
+                    fail .TypeMismatch
+                }
+                encode_value_compact(entries[i].key, mut w, next_depth)?
+                encode_value_compact(entries[i].value, mut w, next_depth)?
+                i += 1u64
+            }
+            w.write_map_end()
+        },
+    }
+}
+
+/// Encode a slice/vector of dynamic struct fields to a `CompactWriter`.
+pub fn encode_struct_compact(
+    fields: [ThriftField],
+    mut w: CompactWriter,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    w.write_struct_begin()?
+    let next_depth: u32 = max_depth - 1u32
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let wt: TType = fields[i].value.wire_type()
+        w.write_field_begin(wt, fields[i].id)?
+        encode_value_compact(fields[i].value, mut w, next_depth)?
+        w.write_field_end()?
+        i += 1u64
+    }
+    w.write_field_stop()?
+    w.write_struct_end()?
+}
+
+/// Encode a complete dynamic `ThriftMessage` to a `CompactWriter`.
+pub fn encode_message_compact(msg: ThriftMessage, mut w: CompactWriter) fails { ThriftError } {
+    w.write_message_begin(msg.name, msg.msg_type, msg.seq_id)?
+    encode_struct_compact(msg.fields.view_of(), mut w, DEFAULT_MAX_DEPTH)?
+    w.write_message_end()?
+}
+
+// ---------------------------------------------------------------------------
+// Direct zero-AST streaming transcoding: Binary <-> Compact
+// ---------------------------------------------------------------------------
+
+/// Stream a single typed value directly from `BinaryReader` into `CompactWriter` without allocating an AST.
+pub fn transcode_value_binary_to_compact(
+    mut r: BinaryReader,
+    mut w: CompactWriter,
+    ty: TType,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    let next_depth: u32 = max_depth - 1u32
+    match ty {
+        .Bool => w.write_bool(r.read_bool()?),
+        .I8 => w.write_i8(r.read_i8()?),
+        .I16 => w.write_i16(r.read_i16()?),
+        .I32 => w.write_i32(r.read_i32()?),
+        .I64 => w.write_i64(r.read_i64()?),
+        .Double => w.write_double(r.read_double()?),
+        .String => {
+            let s: [u8] = r.read_bytes_view()?
+            w.write_bytes(s)?
+        },
+        .Uuid => w.write_uuid(r.read_uuid()?),
+        .Struct => transcode_struct_binary_to_compact(mut r, mut w, next_depth)?,
+        .List => {
+            let lh: ListHeader = r.read_list_begin()?
+            w.write_list_begin(lh.elem_type, lh.size)?
+            let i: u32 = 0u32
+            while i < lh.size {
+                transcode_value_binary_to_compact(mut r, mut w, lh.elem_type, next_depth)?
+                i += 1u32
+            }
+            r.read_list_end()
+            w.write_list_end()
+        },
+        .Set => {
+            let sh: SetHeader = r.read_set_begin()?
+            w.write_set_begin(sh.elem_type, sh.size)?
+            let i: u32 = 0u32
+            while i < sh.size {
+                transcode_value_binary_to_compact(mut r, mut w, sh.elem_type, next_depth)?
+                i += 1u32
+            }
+            r.read_set_end()
+            w.write_set_end()
+        },
+        .Map => {
+            let mh: MapHeader = r.read_map_begin()?
+            w.write_map_begin(mh.key_type, mh.value_type, mh.size)?
+            let i: u32 = 0u32
+            while i < mh.size {
+                transcode_value_binary_to_compact(mut r, mut w, mh.key_type, next_depth)?
+                transcode_value_binary_to_compact(mut r, mut w, mh.value_type, next_depth)?
+                i += 1u32
+            }
+            r.read_map_end()
+            w.write_map_end()
+        },
+        other => fail .InvalidFieldType { raw: other.to_binary_u8() },
+    }
+}
+
+/// Stream a Thrift struct directly from `BinaryReader` into `CompactWriter` without allocating an AST.
+pub fn transcode_struct_binary_to_compact(
+    mut r: BinaryReader,
+    mut w: CompactWriter,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    r.read_struct_begin()?
+    w.write_struct_begin()?
+    let next_depth: u32 = max_depth - 1u32
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.field_type == .Stop {
+            break
+        }
+        w.write_field_begin(fh.field_type, fh.id)?
+        transcode_value_binary_to_compact(mut r, mut w, fh.field_type, next_depth)?
+        r.read_field_end()
+        w.write_field_end()?
+    }
+    r.read_struct_end()?
+    w.write_field_stop()?
+    w.write_struct_end()?
+}
+
+/// Stream a full Thrift RPC message directly from Binary Protocol to Compact Protocol.
+pub fn transcode_message_binary_to_compact(
+    mut r: BinaryReader,
+    mut w: CompactWriter,
+) fails { ThriftError } {
+    let hdr: MessageHeaderView = r.read_message_begin_view()?
+    let name_bytes: [u8] = hdr.name_bytes(r.source())
+    w.write_message_begin_bytes(name_bytes, hdr.msg_type, hdr.seq_id)?
+    let d: u32 = if r.limits().max_depth == 0u32 { DEFAULT_MAX_DEPTH } else { r.limits().max_depth }
+    transcode_struct_binary_to_compact(mut r, mut w, d)?
+    r.read_message_end()
+    w.write_message_end()?
+}
+
+/// Stream a single typed value directly from `CompactReader` into `BinaryWriter` without allocating an AST.
+pub fn transcode_value_compact_to_binary(
+    mut r: CompactReader,
+    mut w: BinaryWriter,
+    ty: TType,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    let next_depth: u32 = max_depth - 1u32
+    match ty {
+        .Bool => w.write_bool(r.read_bool()?),
+        .I8 => w.write_i8(r.read_i8()?),
+        .I16 => w.write_i16(r.read_i16()?),
+        .I32 => w.write_i32(r.read_i32()?),
+        .I64 => w.write_i64(r.read_i64()?),
+        .Double => w.write_double(r.read_double()?),
+        .String => {
+            let s: [u8] = r.read_bytes_view()?
+            w.write_bytes(s)?
+        },
+        .Uuid => w.write_uuid(r.read_uuid()?),
+        .Struct => transcode_struct_compact_to_binary(mut r, mut w, next_depth)?,
+        .List => {
+            let lh: ListHeader = r.read_list_begin()?
+            w.write_list_begin(lh.elem_type, lh.size)?
+            let i: u32 = 0u32
+            while i < lh.size {
+                transcode_value_compact_to_binary(mut r, mut w, lh.elem_type, next_depth)?
+                i += 1u32
+            }
+            r.read_list_end()
+            w.write_list_end()
+        },
+        .Set => {
+            let sh: SetHeader = r.read_set_begin()?
+            w.write_set_begin(sh.elem_type, sh.size)?
+            let i: u32 = 0u32
+            while i < sh.size {
+                transcode_value_compact_to_binary(mut r, mut w, sh.elem_type, next_depth)?
+                i += 1u32
+            }
+            r.read_set_end()
+            w.write_set_end()
+        },
+        .Map => {
+            let mh: MapHeader = r.read_map_begin()?
+            w.write_map_begin(mh.key_type, mh.value_type, mh.size)?
+            let i: u32 = 0u32
+            while i < mh.size {
+                transcode_value_compact_to_binary(mut r, mut w, mh.key_type, next_depth)?
+                transcode_value_compact_to_binary(mut r, mut w, mh.value_type, next_depth)?
+                i += 1u32
+            }
+            r.read_map_end()
+            w.write_map_end()
+        },
+        other => fail .InvalidFieldType { raw: other.to_binary_u8() },
+    }
+}
+
+/// Stream a Thrift struct directly from `CompactReader` into `BinaryWriter` without allocating an AST.
+pub fn transcode_struct_compact_to_binary(
+    mut r: CompactReader,
+    mut w: BinaryWriter,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    r.read_struct_begin()?
+    w.write_struct_begin()?
+    let next_depth: u32 = max_depth - 1u32
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.field_type == .Stop {
+            break
+        }
+        w.write_field_begin(fh.field_type, fh.id)
+        transcode_value_compact_to_binary(mut r, mut w, fh.field_type, next_depth)?
+        r.read_field_end()
+        w.write_field_end()
+    }
+    r.read_struct_end()?
+    w.write_field_stop()
+    w.write_struct_end()?
+}
+
+/// Stream a full Thrift RPC message directly from Compact Protocol to Binary Protocol.
+pub fn transcode_message_compact_to_binary(
+    mut r: CompactReader,
+    mut w: BinaryWriter,
+) fails { ThriftError } {
+    let hdr: MessageHeaderView = r.read_message_begin_view()?
+    let name_bytes: [u8] = hdr.name_bytes(r.source())
+    w.write_message_begin_bytes(name_bytes, hdr.msg_type, hdr.seq_id)?
+    let d: u32 = if r.limits().max_depth == 0u32 { DEFAULT_MAX_DEPTH } else { r.limits().max_depth }
+    transcode_struct_compact_to_binary(mut r, mut w, d)?
+    r.read_message_end()
+    w.write_message_end()
+}
+
+/// Convenience helper: transcode one complete Binary Protocol RPC message into Compact Protocol bytes.
+pub fn binary_to_compact(data: [u8]) -> Vec<u8> fails { ThriftError } {
+    let r: BinaryReader = BinaryReader.new(data)
+    let w: CompactWriter = CompactWriter.with_capacity(data.len())
+    transcode_message_binary_to_compact(mut r, mut w)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    w.into_vec()
+}
+
+/// Convenience helper: transcode one complete Compact Protocol RPC message into Binary Protocol bytes.
+pub fn compact_to_binary(data: [u8]) -> Vec<u8> fails { ThriftError } {
+    let r: CompactReader = CompactReader.new(data)
+    let w: BinaryWriter = BinaryWriter.with_capacity(data.len() + 32u64)
+    transcode_message_compact_to_binary(mut r, mut w)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    w.into_vec()
+}

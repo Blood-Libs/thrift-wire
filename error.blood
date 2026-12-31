@@ -1,0 +1,69 @@
+/// Error taxonomy for Apache Thrift wire protocols (Binary, Compact), Framed Transport,
+/// dynamic values / transcoding, and `.thrift` IDL parsing.
+///
+/// All error values are `@derive(Copy, Eq, Show)` and perform zero heap allocation so
+/// zero-allocation readers and `@budget(max_heap_allocs: 0)` tests remain allocation-free
+/// even on failure paths.
+namespace thrift_wire
+
+/// Granular syntax error reason emitted by the `.thrift` IDL lexer and parser.
+@derive(Copy, Eq, Show)
+pub enum IdlErrorKind {
+    UnexpectedChar
+    UnterminatedString
+    InvalidEscape
+    UnterminatedComment
+    InvalidNumber
+    UnexpectedToken
+    UnexpectedEof
+    ExpectedIdent
+    ExpectedString
+    ExpectedInt
+    ExpectedType
+    ExpectedToken
+    DuplicateFieldId
+    NegativeEnumValue
+    MaxDepthExceeded
+}
+
+/// All recoverable failure modes across Thrift Binary/Compact wire codecs, Framed Transport,
+/// dynamic values / transcoding, and `.thrift` IDL parsing.
+@derive(Copy, Eq, Show)
+pub enum ThriftError {
+    /// Input ended before the expected bytes were available.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// Invalid or unsupported Binary Protocol version header (or non-strict message in strict mode).
+    BadVersion { pub header: u32 }
+    /// Compact Protocol magic byte did not equal `0x82`, or version bits `[4:0]` did not equal `1`.
+    InvalidCompactHeader { pub protocol_id: u8, pub version: u8 }
+    /// Unrecognized Thrift message type byte (valid values: `1..=4`).
+    InvalidMessageType { pub raw: u8 }
+    /// Unrecognized Thrift wire field/element type byte.
+    InvalidFieldType { pub raw: u8 }
+    /// Invalid Compact boolean element byte (expected `0`, `1`, or `2`).
+    InvalidBool { pub raw: u8 }
+    /// String payload contained ill-formed UTF-8 starting at byte offset `at`.
+    InvalidUtf8 { pub at: u64 }
+    /// Negative length prefix encountered for a string, binary, container, or frame.
+    NegativeSize { pub size: i32 }
+    /// Decoded or encoded string, binary, container, message, or frame exceeded configured limits.
+    SizeLimit { pub size: u64, pub limit: u64 }
+    /// Nested struct or container depth exceeded configured maximum depth (anti-DoS).
+    DepthLimit { pub max_depth: u32 }
+    /// ULEB128 varint exceeded maximum byte width (`5` for u32, `10` for u64).
+    VarintOverflow { pub offset: u64 }
+    /// Compact Protocol field-ID delta addition overflowed `i16`.
+    FieldIdOverflow { pub last_id: i16, pub delta: u8 }
+    /// `read_struct_end` / `write_struct_end` called without a matching `*_struct_begin`.
+    StackUnderflow
+    /// Pending Compact bool field header was not followed by `write_bool` before next field/stop/end.
+    PendingBoolField { pub field_id: i16 }
+    /// Attempted to write an unsupported `TType` (e.g., `Void` in Compact, or `Stop` as element type).
+    UnsupportedType { pub raw: u8 }
+    /// Caller expected all bytes to be consumed, but `remaining` bytes remained.
+    TrailingBytes { pub remaining: u64 }
+    /// Dynamic `ThriftValue` type did not match the declared container or field type.
+    TypeMismatch
+    /// `.thrift` IDL lexing or parsing failure at 1-based `(line, col)`.
+    IdlSyntax { pub line: u32, pub col: u32, pub kind: IdlErrorKind }
+}

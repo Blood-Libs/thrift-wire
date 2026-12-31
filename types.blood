@@ -1,0 +1,484 @@
+/// Core Apache Thrift wire types, protocol constants, limits, zero-copy headers,
+/// 128-bit UUID representation, and branchless ZigZag codecs.
+namespace thrift_wire
+
+// ---------------------------------------------------------------------------
+// Wire protocol constants (per Apache Thrift specifications)
+// ---------------------------------------------------------------------------
+
+/// Strict Binary Protocol version 1 header prefix (`0x8001_0000 | msg_type`).
+pub const BINARY_VERSION_1: u32 = 0x8001_0000u32
+/// Bitmask extracting the upper 16-bit version field from a Binary message header.
+pub const BINARY_VERSION_MASK: u32 = 0xFFFF_0000u32
+
+/// Compact Protocol magic protocol ID (`0x82`).
+pub const COMPACT_PROTOCOL_ID: u8 = 0x82u8
+/// Compact Protocol wire version (`1`, stored in low 5 bits).
+pub const COMPACT_VERSION: u8 = 0x01u8
+/// Bitmask extracting the low 5-bit version from the second Compact message byte.
+pub const COMPACT_VERSION_MASK: u8 = 0x1Fu8
+
+/// Default maximum message byte size (`100 MiB`, matching Apache Thrift `TConfiguration`).
+pub const DEFAULT_MAX_MESSAGE_SIZE: u64 = 104_857_600u64
+/// Default maximum framed transport payload size (`16,384,000` bytes).
+pub const DEFAULT_MAX_FRAME_SIZE: u32 = 16_384_000u32
+/// Default maximum string/binary byte size (`100 MiB`).
+pub const DEFAULT_MAX_STRING_SIZE: u64 = 104_857_600u64
+/// Default maximum container element count (`0` = bounded only by `max_message_size`).
+pub const DEFAULT_MAX_CONTAINER_SIZE: u64 = 0u64
+/// Default maximum struct / container nesting depth (`64`).
+pub const DEFAULT_MAX_DEPTH: u32 = 64u32
+
+// ---------------------------------------------------------------------------
+// MessageType (Call=1, Reply=2, Exception=3, Oneway=4)
+// ---------------------------------------------------------------------------
+
+/// Apache Thrift RPC message type discriminator.
+@derive(Copy, Eq, Show)
+pub enum MessageType {
+    Call
+    Reply
+    Exception
+    Oneway
+}
+
+/// Convert a `MessageType` to its wire byte (`1..=4`).
+@inline(always)
+pub fn MessageType.to_u8(t: MessageType) -> u8 {
+    match t {
+        .Call => 1u8,
+        .Reply => 2u8,
+        .Exception => 3u8,
+        .Oneway => 4u8,
+    }
+}
+
+/// Decode a wire byte (`1..=4`) into a `MessageType`.
+@inline(always)
+pub fn MessageType.from_u8(raw: u8) -> MessageType fails { ThriftError } {
+    match raw {
+        1u8 => .Call,
+        2u8 => .Reply,
+        3u8 => .Exception,
+        4u8 => .Oneway,
+        _ => fail .InvalidMessageType { raw },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TType (wire field and element types)
+// ---------------------------------------------------------------------------
+
+/// Apache Thrift field and collection element type tag.
+@derive(Copy, Eq, Show)
+pub enum TType {
+    Stop
+    Void
+    Bool
+    I8
+    Double
+    I16
+    I32
+    I64
+    String
+    Struct
+    Map
+    Set
+    List
+    Uuid
+}
+
+/// Encode `TType` to its Binary Protocol wire byte (`0..=16`).
+@inline(always)
+pub fn TType.to_binary_u8(t: TType) -> u8 {
+    match t {
+        .Stop => 0u8,
+        .Void => 1u8,
+        .Bool => 2u8,
+        .I8 => 3u8,
+        .Double => 4u8,
+        .I16 => 6u8,
+        .I32 => 8u8,
+        .I64 => 10u8,
+        .String => 11u8,
+        .Struct => 12u8,
+        .Map => 13u8,
+        .Set => 14u8,
+        .List => 15u8,
+        .Uuid => 16u8,
+    }
+}
+
+/// Decode a Binary Protocol wire type byte into `TType`.
+@inline(always)
+pub fn TType.from_binary_u8(raw: u8) -> TType fails { ThriftError } {
+    match raw {
+        0u8 => .Stop,
+        1u8 => .Void,
+        2u8 => .Bool,
+        3u8 => .I8,
+        4u8 => .Double,
+        6u8 => .I16,
+        8u8 => .I32,
+        10u8 => .I64,
+        11u8 => .String,
+        12u8 => .Struct,
+        13u8 => .Map,
+        14u8 => .Set,
+        15u8 => .List,
+        16u8 => .Uuid,
+        _ => fail .InvalidFieldType { raw },
+    }
+}
+
+/// Encode a non-bool `TType` to its Compact Protocol 4-bit type nibble.
+/// (Booleans in struct fields use `1` for `true` and `2` for `false` inline.)
+@inline(always)
+pub fn TType.to_compact_u8(t: TType) -> u8 fails { ThriftError } {
+    match t {
+        .Stop => 0u8,
+        .I8 => 3u8,
+        .I16 => 4u8,
+        .I32 => 5u8,
+        .I64 => 6u8,
+        .Double => 7u8,
+        .String => 8u8,
+        .List => 9u8,
+        .Set => 10u8,
+        .Map => 11u8,
+        .Struct => 12u8,
+        .Uuid => 13u8,
+        other => fail .UnsupportedType { raw: other.to_binary_u8() },
+    }
+}
+
+/// Encode any collection element `TType` (including `Bool -> 1`) to its Compact Protocol 4-bit nibble.
+@inline(always)
+pub fn TType.to_compact_collection_u8(t: TType) -> u8 fails { ThriftError } {
+    match t {
+        .Bool => 1u8,
+        other => other.to_compact_u8()?,
+    }
+}
+
+/// Decode a Compact Protocol non-bool field 4-bit type nibble into `TType`.
+@inline(always)
+pub fn TType.from_compact_u8(raw: u8) -> TType fails { ThriftError } {
+    match raw {
+        0u8 => .Stop,
+        3u8 => .I8,
+        4u8 => .I16,
+        5u8 => .I32,
+        6u8 => .I64,
+        7u8 => .Double,
+        8u8 => .String,
+        9u8 => .List,
+        10u8 => .Set,
+        11u8 => .Map,
+        12u8 => .Struct,
+        13u8 => .Uuid,
+        _ => fail .InvalidFieldType { raw },
+    }
+}
+
+/// Decode a Compact Protocol collection element 4-bit type nibble (accepts both `1` and `2` for `Bool` per spec).
+@inline(always)
+pub fn TType.from_compact_collection_u8(raw: u8) -> TType fails { ThriftError } {
+    if raw == 1u8 || raw == 2u8 {
+        .Bool
+    } else {
+        TType.from_compact_u8(raw)?
+    }
+}
+
+/// Fixed wire byte size in Binary Protocol, or `0` for variable-size types.
+@inline(always)
+pub fn TType.binary_fixed_size(t: TType) -> u64 {
+    match t {
+        .Bool | .I8 => 1u64,
+        .I16 => 2u64,
+        .I32 => 4u64,
+        .I64 | .Double => 8u64,
+        .Uuid => 16u64,
+        _ => 0u64,
+    }
+}
+
+/// Minimum wire byte size in Binary Protocol (for anti-DoS container pre-checks).
+@inline(always)
+pub fn TType.min_binary_size(t: TType) -> u64 {
+    match t {
+        .Stop | .Void | .Bool | .I8 | .Struct => 1u64,
+        .I16 => 2u64,
+        .I32 | .String | .List | .Set | .Map => 4u64,
+        .I64 | .Double => 8u64,
+        .Uuid => 16u64,
+    }
+}
+
+/// Minimum wire byte size in Compact Protocol (for anti-DoS container pre-checks).
+@inline(always)
+pub fn TType.min_compact_size(t: TType) -> u64 {
+    match t {
+        .Double => 8u64,
+        .Uuid => 16u64,
+        _ => 1u64,
+    }
+}
+
+/// Fixed wire byte size of a collection element in Compact Protocol, or `0` for variable-size types.
+@inline(always)
+pub fn TType.compact_fixed_elem_size(t: TType) -> u64 {
+    match t {
+        .Bool | .I8 => 1u64,
+        .Double => 8u64,
+        .Uuid => 16u64,
+        _ => 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Limits (anti-DoS protocol configuration)
+// ---------------------------------------------------------------------------
+
+/// Protocol safety limits matching Apache Thrift `TConfiguration`.
+/// Any limit set to `0` disables that specific cap.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_message_size: u64
+    pub max_frame_size: u32
+    pub max_string_size: u64
+    pub max_container_size: u64
+    pub max_depth: u32
+}
+
+/// Standard Apache Thrift limits (`100 MiB` message/string, `16,384,000` B frame, depth `64`).
+@inline(always)
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+        max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+        max_string_size: DEFAULT_MAX_STRING_SIZE,
+        max_container_size: DEFAULT_MAX_CONTAINER_SIZE,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Unbounded limits except the 64-level inline struct stack ceiling for Compact readers.
+@inline(always)
+pub fn Limits.no_limits() -> Limits {
+    Limits {
+        max_message_size: 0u64,
+        max_frame_size: 0u32,
+        max_string_size: 0u64,
+        max_container_size: 0u64,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Validate a string or binary byte length against `max_string_size`.
+@inline(always)
+pub fn Limits.check_string_len(lim: Limits, len: u64) fails { ThriftError } {
+    if lim.max_string_size != 0u64 && len > lim.max_string_size {
+        fail .SizeLimit { size: len, limit: lim.max_string_size }
+    }
+}
+
+/// Validate a container element count against `max_container_size` and `max_message_size`.
+@inline(always)
+pub fn Limits.check_container(lim: Limits, count: u64, min_elem_bytes: u64) fails { ThriftError } {
+    if lim.max_container_size != 0u64 && count > lim.max_container_size {
+        fail .SizeLimit { size: count, limit: lim.max_container_size }
+    }
+    if lim.max_message_size != 0u64 && min_elem_bytes != 0u64 {
+        let max_elems: u64 = lim.max_message_size / min_elem_bytes
+        if count > max_elems {
+            fail .SizeLimit { size: count, limit: max_elems }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol headers
+// ---------------------------------------------------------------------------
+
+/// Decoded Thrift RPC message header with owned method name.
+@derive(Eq, Show)
+pub struct MessageHeader {
+    pub name: str
+    pub msg_type: MessageType
+    pub seq_id: i32
+}
+
+/// Zero-copy Thrift RPC message header storing byte offsets of the validated UTF-8 method name.
+@derive(Copy, Eq, Show)
+pub struct MessageHeaderView {
+    pub name_start: u64
+    pub name_len: u64
+    pub msg_type: MessageType
+    pub seq_id: i32
+}
+
+/// Borrow the method name bytes from the source buffer using `h`.
+@inline(always)
+pub fn MessageHeaderView.name_bytes(h: MessageHeaderView, src: [u8]) -> [u8] {
+    src[h.name_start..h.name_start + h.name_len]
+}
+
+/// Decoded Thrift struct field header (`field_type == .Stop` signals end of struct).
+@derive(Copy, Eq, Show)
+pub struct FieldHeader {
+    pub field_type: TType
+    pub id: i16
+}
+
+/// True iff this field header is the struct-terminating `STOP` marker (`0x00`).
+@inline(always)
+pub fn FieldHeader.is_stop(f: FieldHeader) -> bool {
+    f.field_type == .Stop
+}
+
+/// Decoded Thrift list header.
+@derive(Copy, Eq, Show)
+pub struct ListHeader {
+    pub elem_type: TType
+    pub size: u32
+}
+
+/// Decoded Thrift set header.
+@derive(Copy, Eq, Show)
+pub struct SetHeader {
+    pub elem_type: TType
+    pub size: u32
+}
+
+/// Decoded Thrift map header.
+/// Note: in Compact Protocol an empty map (`size == 0`) omits the key/value type byte on the wire,
+/// so `key_type` and `value_type` are reported as `.Stop`.
+@derive(Copy, Eq, Show)
+pub struct MapHeader {
+    pub key_type: TType
+    pub value_type: TType
+    pub size: u32
+}
+
+// ---------------------------------------------------------------------------
+// 128-bit Thrift UUID (big-endian network order, stored as hi/lo u64 words)
+// ---------------------------------------------------------------------------
+
+/// 128-bit UUID in standard RFC 4122 / Apache Thrift big-endian network order.
+/// Stored as two big-endian 64-bit words for fast two-word loads/stores and `@derive(Copy, Eq, Ord, Hash)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Uuid {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Nil UUID (`00000000-0000-0000-0000-000000000000`).
+@inline(always)
+pub fn Uuid.nil() -> Uuid {
+    Uuid { hi: 0u64, lo: 0u64 }
+}
+
+/// Construct a `Uuid` from two big-endian 64-bit words.
+@inline(always)
+pub fn Uuid.from_words(hi: u64, lo: u64) -> Uuid {
+    Uuid { hi, lo }
+}
+
+/// Construct a `Uuid` from a 16-byte big-endian array.
+@inline(always)
+pub fn Uuid.from_bytes(b: [u8; 16]) -> Uuid {
+    Uuid {
+        hi: std.bytes.load_u64_be(b, 0u64),
+        lo: std.bytes.load_u64_be(b, 8u64),
+    }
+}
+
+/// Construct a `Uuid` from the first 16 bytes of a slice (fails `UnexpectedEof` if shorter).
+@inline(always)
+pub fn Uuid.from_slice(s: [u8]) -> Uuid fails { ThriftError } {
+    if s.len() < 16u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 16u64 }
+    }
+    Uuid {
+        hi: std.bytes.load_u64_be(s, 0u64),
+        lo: std.bytes.load_u64_be(s, 8u64),
+    }
+}
+
+/// Convert `Uuid` to its 16-byte big-endian network representation.
+@inline(always)
+pub fn Uuid.to_bytes(u: Uuid) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    std.bytes.store_u64_be_slice(mut out, 0u64, u.hi)
+    std.bytes.store_u64_be_slice(mut out, 8u64, u.lo)
+    out
+}
+
+/// Convert `Uuid` to a `std.Uuid`.
+@inline(always)
+pub fn Uuid.to_std(u: Uuid) -> std.Uuid {
+    std.Uuid { hi: u.hi, lo: u.lo }
+}
+
+/// Convert a `std.Uuid` to a Thrift `Uuid`.
+@inline(always)
+pub fn Uuid.from_std(u: std.Uuid) -> Uuid {
+    Uuid { hi: u.hi, lo: u.lo }
+}
+
+// ---------------------------------------------------------------------------
+// Branchless ZigZag encoding & decoding (for Compact Protocol varints)
+// ---------------------------------------------------------------------------
+
+/// ZigZag-encode `i16` into `u16` (`0 -> 0`, `-1 -> 1`, `1 -> 2`, `i16::MIN -> 65535`).
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i16(n: i16) -> u16 {
+    let u: u16 = n.to_u16()
+    let mask: u16 = if n < 0i16 { 0xFFFFu16 } else { 0u16 }
+    (u << 1u16) ^ mask
+}
+
+/// ZigZag-decode `u16` back to `i16`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i16(n: u16) -> i16 {
+    let mask: u16 = 0u16 - (n & 1u16)
+    ((n >> 1u16) ^ mask).to_i16()
+}
+
+/// ZigZag-encode `i32` into `u32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i32(n: i32) -> u32 {
+    let u: u32 = n.to_u32()
+    let mask: u32 = if n < 0i32 { 0xFFFF_FFFFu32 } else { 0u32 }
+    (u << 1u32) ^ mask
+}
+
+/// ZigZag-decode `u32` back to `i32`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i32(n: u32) -> i32 {
+    let mask: u32 = 0u32 - (n & 1u32)
+    ((n >> 1u32) ^ mask).to_i32()
+}
+
+/// ZigZag-encode `i64` into `u64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_encode_i64(n: i64) -> u64 {
+    let u: u64 = n.to_u64()
+    let mask: u64 = if n < 0i64 { std.u64.MAX } else { 0u64 }
+    (u << 1u64) ^ mask
+}
+
+/// ZigZag-decode `u64` back to `i64`.
+@inline(always)
+@overflow(wrap)
+pub fn zigzag_decode_i64(n: u64) -> i64 {
+    let mask: u64 = 0u64 - (n & 1u64)
+    ((n >> 1u64) ^ mask).to_i64()
+}

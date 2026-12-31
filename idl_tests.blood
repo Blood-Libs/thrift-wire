@@ -1,0 +1,240 @@
+/// Comprehensive tests for the `.thrift` IDL lexer and parser (`idl.blood`),
+/// including real-world constructs from Apache Thrift `ThriftTest.thrift` and `AnnotationTest.thrift`.
+namespace thrift_wire
+
+test "idl_headers_comments_const_typedef_enum_senum" {
+    let src: str = """
+# hash comment
+// line comment
+/* block
+ * comment */
+include "shared.thrift"
+cpp_include "<vector>"
+namespace * org.example.thrift
+namespace py.twisted ExampleTwisted
+namespace xsd test (uri = 'http://thrift.apache.org/ns/Test')
+
+const i32 MAX_ITEMS = 0x100;
+const double RATIO = -2.5e-3
+const bool ENABLED = true
+const list<string> TAGS = ["alpha", 'beta\\n\\t\\"']
+const map<string, i32> WEIGHTS = {"a": 1, "b": -2}
+
+typedef string (unicode.encoding = "UTF-16") WideString (custom.tag = "yes")
+typedef list<double (cpp.fixed_point = "16")> FixedList
+
+enum Status {
+    OK,
+    WARN = 5,
+    ERROR (severity = "high"),
+} (enum.flags)
+
+senum LegacyKind {
+    "FAST",
+    "SAFE",
+}
+"""
+    let doc: IdlDocument = parse_idl(src)?
+    assert doc.headers.len() == 5u64
+    assert doc.definitions.len() == 9u64
+
+    // Check namespace with annotation
+    match doc.headers[4u64] {
+        .Namespace { scope, name, annotations } => {
+            assert scope == "xsd" && name == "test"
+            assert annotations.len() == 1u64
+            assert annotations[0u64].key == "uri"
+            assert annotations[0u64].value == "http://thrift.apache.org/ns/Test"
+        },
+        _ => assert false,
+    }
+
+    // Check hex const
+    match doc.definitions[0u64] {
+        .Const(c) => {
+            assert c.name == "MAX_ITEMS"
+            assert c.value == .Int(256i64)
+        },
+        _ => assert false,
+    }
+
+    // Check enum auto-numbering (0, 5, 6) + valueless flag annotation -> "1"
+    match doc.definitions[7u64] {
+        .Enum(e) => {
+            assert e.name == "Status"
+            assert e.values.len() == 3u64
+            assert e.values[0u64].value == 0i32 && e.values[0u64].explicit_value.is_none()
+            assert e.values[1u64].value == 5i32 && e.values[1u64].explicit_value == .Some(5i32)
+            assert e.values[2u64].value == 6i32 && e.values[2u64].annotations.len() == 1u64
+            assert e.annotations.len() == 1u64
+            assert e.annotations[0u64].key == "enum.flags" && e.annotations[0u64].value == "1"
+        },
+        _ => assert false,
+    }
+
+    // Check senum
+    match doc.definitions[8u64] {
+        .Senum(se) => {
+            assert se.name == "LegacyKind" && se.values.len() == 2u64
+            assert se.values[0u64] == "FAST" && se.values[1u64] == "SAFE"
+        },
+        _ => assert false,
+    }
+}
+
+test "idl_structs_unions_exceptions_services_and_deep_containers" {
+    let src: str = """
+struct CrazyNesting {
+  1: required string string_field,
+  2: optional set<i32> set_field = [1, 2, 3],
+  3: list<map<set<i32> (python.immutable = ""), map<i32, set<list<map<string, binary>>>>>> deep_field,
+  4: optional uuid id,
+  5: byte legacy_byte = -1
+} (
+  cpp.type = "DenseFoo",
+  annotation.without.value,
+)
+
+union Payload {
+  1: string text,
+  2: binary raw,
+  3: i64 num,
+}
+
+exception ServiceError {
+  1: i32 code (foo = "bar"),
+  2: string message,
+}
+
+service BaseService {
+  void ping(),
+}
+
+service UserService extends BaseService {
+  oneway void fireEvent(1: string name, 2: map<string, string> meta),
+  CrazyNesting fetch(1: i64 user_id, 2: optional bool verbose = false) throws (
+    1: ServiceError err1,
+  ) (deprecated = "Use fetchV2()"),
+} (service.tier = "core")
+"""
+    let doc: IdlDocument = parse_idl(src)?
+    assert doc.definitions.len() == 5u64
+
+    match doc.definitions[0u64] {
+        .Struct(s) => {
+            assert s.kind == .Struct && s.name == "CrazyNesting"
+            assert s.fields.len() == 5u64
+            assert s.fields[0u64].id == .Some(1i16) && s.fields[0u64].requiredness == .Required
+            assert s.fields[1u64].requiredness == .Optional && s.fields[1u64].default_value.is_some()
+            assert s.fields[3u64].field_type.ty == .Uuid
+            assert s.annotations.len() == 2u64
+            assert s.annotations[1u64].key == "annotation.without.value" && s.annotations[1u64].value == "1"
+        },
+        _ => assert false,
+    }
+
+    match doc.definitions[1u64] {
+        .Struct(u) => assert u.kind == .Union && u.name == "Payload" && u.fields.len() == 3u64,
+        _ => assert false,
+    }
+
+    match doc.definitions[2u64] {
+        .Struct(ex) => assert ex.kind == .Exception && ex.name == "ServiceError" && ex.fields.len() == 2u64,
+        _ => assert false,
+    }
+
+    match doc.definitions[4u64] {
+        .Service(svc) => {
+            assert svc.name == "UserService"
+            assert svc.extends_name == .Some("BaseService")
+            assert svc.functions.len() == 2u64
+            assert svc.functions[0u64].oneway == true
+            assert svc.functions[0u64].return_type.is_none()
+            assert svc.functions[1u64].oneway == false
+            assert svc.functions[1u64].throws.len() == 1u64
+            assert svc.functions[1u64].annotations.len() == 1u64
+            assert svc.annotations.len() == 1u64
+        },
+        _ => assert false,
+    }
+}
+
+test "idl_syntax_errors_report_line_and_kind" {
+    let err1: bool = try {
+        let _ = parse_idl("struct Broken {\n  1: string s = \"unterminated\n}")?
+        false
+    } catch {
+        ThriftError.IdlSyntax { line, kind, .. } => line == 2u32 && kind == .UnterminatedString,
+        _ => ?,
+    }
+    assert err1
+
+    let err2: bool = try {
+        let _ = parse_idl("/* unclosed comment")?
+        false
+    } catch {
+        ThriftError.IdlSyntax { kind, .. } => kind == .UnterminatedComment,
+        _ => ?,
+    }
+    assert err2
+
+    let err3: bool = try {
+        let _ = parse_idl("struct S { 1: string x = \"\\q\" }")?
+        false
+    } catch {
+        ThriftError.IdlSyntax { kind, .. } => kind == .InvalidEscape,
+        _ => ?,
+    }
+    assert err3
+}
+
+test "idl_cpp_type_xsd_legacy_and_annotation_test_patterns" {
+    let src: str = """
+php_namespace LegacyPhp
+xsd_namespace "http://example.com/xsd"
+
+typedef list cpp_type "std::list<int>" <i32> IntLinkedList
+typedef map cpp_type "std::unordered_map" <string, binary> FastMap
+
+struct LegacyRecord xsd_all {
+  1: slist legacy_str xsd_optional xsd_nillable
+  2: i32 count = +42 xsd_attrs { 1: string attr_name }
+  3: optional set<binary> empty_set = {}
+  4: optional map<binary, i32> empty_map = {}
+} (cpp.customostream)
+
+service LegacySvc {
+  async void notify(1: string msg) (deprecated)
+}
+"""
+    let doc: IdlDocument = parse_idl(src)?
+    assert doc.headers.len() == 2u64
+    assert doc.definitions.len() == 4u64
+    match doc.definitions[0u64] {
+        .Typedef(td) => {
+            match td.target.ty {
+                .List { cpp_type, .. } => assert cpp_type == .Some("std::list<int>"),
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+    match doc.definitions[2u64] {
+        .Struct(st) => {
+            assert st.fields.len() == 4u64
+            assert st.fields[0u64].field_type.ty == .Slist
+            assert st.fields[1u64].default_value == .Some(.Int(42i64))
+            assert st.annotations.len() == 1u64 && st.annotations[0u64].key == "cpp.customostream"
+        },
+        _ => assert false,
+    }
+    match doc.definitions[3u64] {
+        .Service(svc) => {
+            assert svc.functions.len() == 1u64
+            assert svc.functions[0u64].oneway == true
+            assert svc.functions[0u64].annotations[0u64].key == "deprecated"
+            assert svc.functions[0u64].annotations[0u64].value == "1"
+        },
+        _ => assert false,
+    }
+}

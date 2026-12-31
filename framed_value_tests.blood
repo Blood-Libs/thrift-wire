@@ -1,0 +1,181 @@
+/// Tests for Framed Transport (`framed.blood`), `TApplicationException`,
+/// dynamic `ThriftValue`, and direct Binary <-> Compact streaming transcoding (`value.blood`).
+namespace thrift_wire
+
+priv fn fv_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "framed_transport_multi_frame_and_in_place" {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_frame(mut out, [0x01u8, 0x02u8, 0x03u8], DEFAULT_MAX_FRAME_SIZE)?
+    write_frame(mut out, [], DEFAULT_MAX_FRAME_SIZE)?
+    let hp: u64 = begin_frame_in_place(mut out)
+    out.push_str("thrift")
+    finish_frame_in_place(mut out, hp, DEFAULT_MAX_FRAME_SIZE)?
+
+    let r: FrameReader = FrameReader.new(out.view_of())
+    let f1: [u8] = r.read_frame()? ?? []
+    assert fv_bytes_eq(f1, [0x01u8, 0x02u8, 0x03u8])
+    let f2: [u8] = r.read_frame()? ?? [0xFFu8]
+    assert f2.len() == 0u64
+    let f3: [u8] = r.read_frame()? ?? []
+    assert fv_bytes_eq(f3, "thrift")
+    assert r.read_frame()?.is_none()
+    assert r.is_empty()
+
+    // Single frame helper + trailing bytes rejection
+    let single: Vec<u8> = encode_frame([0xAAu8, 0xBBu8])?
+    let dec: [u8] = read_single_frame(single.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+    assert fv_bytes_eq(dec, [0xAAu8, 0xBBu8])
+
+    let extra: Vec<u8> = single.clone()
+    extra.push(0x00u8)
+    let got_trail: bool = try {
+        let _ = read_single_frame(extra.view_of(), DEFAULT_MAX_FRAME_SIZE)?
+        false
+    } catch {
+        ThriftError.TrailingBytes { remaining } => remaining == 1u64,
+        _ => ?,
+    }
+    assert got_trail
+
+    // Max frame size limit
+    let r_lim: FrameReader = FrameReader.with_max_size(single.view_of(), 1u32)
+    let got_lim: bool = try {
+        let _ = r_lim.read_frame()?
+        false
+    } catch {
+        ThriftError.SizeLimit { size, limit } => size == 2u64 && limit == 1u64,
+        _ => ?,
+    }
+    assert got_lim
+
+    // Negative frame size
+    let neg: [u8; 4] = [0x80u8, 0x00u8, 0x00u8, 0x01u8]
+    let r_neg: FrameReader = FrameReader.new(neg)
+    let got_neg: bool = try {
+        let _ = r_neg.read_frame()?
+        false
+    } catch {
+        ThriftError.NegativeSize { .. } => true,
+        _ => ?,
+    }
+    assert got_neg
+}
+
+test "application_exception_all_11_types_binary_and_compact" {
+    let i: i32 = 0i32
+    while i <= 10i32 {
+        let kind: ApplicationExceptionType = ApplicationExceptionType.try_from_i32(i) ?? .Unknown
+        assert kind.to_i32() == i
+        let exc: ApplicationException = ApplicationException.new(kind, "boom-$i")
+
+        // Binary roundtrip
+        let wb: BinaryWriter = BinaryWriter.new()
+        exc.write_binary(mut wb)?
+        let rb: BinaryReader = BinaryReader.new(wb.as_bytes())
+        let dec_b: ApplicationException = ApplicationException.read_binary(mut rb)?
+        assert dec_b == exc && rb.is_empty()
+
+        // Compact roundtrip
+        let wc: CompactWriter = CompactWriter.new()
+        exc.write_compact(mut wc)?
+        let rc: CompactReader = CompactReader.new(wc.as_bytes())
+        let dec_c: ApplicationException = ApplicationException.read_compact(mut rc)?
+        assert dec_c == exc && rc.is_empty()
+        i += 1i32
+    }
+    assert ApplicationExceptionType.try_from_i32(11i32).is_none()
+    assert ApplicationExceptionType.from_i32(999i32) == .Unknown
+}
+
+test "dynamic_thrift_value_and_cross_protocol_transcode" {
+    let inner_fields: Vec<ThriftField> = []
+    inner_fields.push(ThriftField.new(1i16, .Bool(true)))
+    inner_fields.push(ThriftField.new(2i16, .Bool(false)))
+    inner_fields.push(ThriftField.new(3i16, .I16(-1234i16)))
+    inner_fields.push(ThriftField.new(20i16, ThriftValue.double(-42.125)))
+
+    let list_items: Vec<ThriftValue> = []
+    list_items.push(.I32(-1i32))
+    list_items.push(.I32(0i32))
+    list_items.push(.I32(123456i32))
+
+    let map_entries: Vec<ThriftMapEntry> = []
+    map_entries.push(ThriftMapEntry.new(.Binary([0x61u8, 0x62u8]), .I64(-9876543210i64)))
+    map_entries.push(ThriftMapEntry.new(.Binary([0x63u8]), .I64(42i64)))
+
+    let fields: Vec<ThriftField> = []
+    fields.push(ThriftField.new(1i16, .Bool(true)))
+    fields.push(ThriftField.new(2i16, .I8(-7i8)))
+    fields.push(ThriftField.new(3i16, .I64(9007199254740993i64)))
+    fields.push(ThriftField.new(4i16, .Binary([0x68u8, 0x69u8])))
+    fields.push(ThriftField.new(5i16, .Uuid(Uuid.from_words(0xDEADBEEF_CAFEBABEu64, 0x01234567_89ABCDEFu64))))
+    fields.push(ThriftField.new(6i16, .Struct(move inner_fields)))
+    fields.push(ThriftField.new(7i16, .List { elem_type: .I32, items: move list_items }))
+    fields.push(ThriftField.new(25i16, .Map { key_type: .String, value_type: .I64, entries: move map_entries }))
+
+    let msg: ThriftMessage = ThriftMessage.new("processBatch", .Call, 4242i32, move fields)
+
+    // Encode Binary
+    let wb: BinaryWriter = BinaryWriter.new()
+    encode_message_binary(msg, mut wb)?
+    let bin_bytes: [u8] = wb.as_bytes()
+
+    // Encode Compact directly
+    let wc: CompactWriter = CompactWriter.new()
+    encode_message_compact(msg, mut wc)?
+    let cmp_bytes: [u8] = wc.as_bytes()
+
+    // Streaming transcode Binary -> Compact must match direct Compact encoding byte-for-byte!
+    let transcoded_cmp: Vec<u8> = binary_to_compact(bin_bytes)?
+    assert fv_bytes_eq(transcoded_cmp.view_of(), cmp_bytes)
+
+    // Streaming transcode Compact -> Binary must match direct Binary encoding byte-for-byte!
+    let transcoded_bin: Vec<u8> = compact_to_binary(cmp_bytes)?
+    assert fv_bytes_eq(transcoded_bin.view_of(), bin_bytes)
+
+    // Decode both back to ThriftMessage and compare structurally
+    let rb: BinaryReader = BinaryReader.new(transcoded_bin.view_of())
+    let dec_b: ThriftMessage = decode_message_binary(mut rb)?
+    let rc: CompactReader = CompactReader.new(transcoded_cmp.view_of())
+    let dec_c: ThriftMessage = decode_message_compact(mut rc)?
+    assert dec_b == msg
+    assert dec_c == msg
+}
+
+test "uuid_helpers_and_application_exception_unknown_field_skip" {
+    let raw: [u8; 16] = [
+        0x55u8, 0x0Eu8, 0x84u8, 0x00u8, 0xE2u8, 0x9Bu8, 0x41u8, 0xD4u8,
+        0xA7u8, 0x16u8, 0x44u8, 0x66u8, 0x55u8, 0x44u8, 0x00u8, 0x00u8,
+    ]
+    let u: Uuid = Uuid.from_bytes(raw)
+    assert fv_bytes_eq(u.to_bytes(), raw)
+    assert Uuid.from_slice(raw)? == u
+    assert Uuid.from_std(u.to_std()) == u
+
+    // ApplicationException with an extra unknown field (field 99) skipped cleanly in Compact
+    let wc: CompactWriter = CompactWriter.new()
+    wc.write_struct_begin()?
+    wc.write_field_begin(.String, 1i16)?
+    wc.write_string("bad method")?
+    wc.write_field_begin(.I32, 2i16)?
+    wc.write_i32(1i32)
+    wc.write_field_begin(.List, 99i16)?
+    wc.write_list_begin(.I64, 2u32)?
+    wc.write_i64(10i64)
+    wc.write_i64(20i64)
+    wc.write_field_stop()?
+    wc.write_struct_end()?
+
+    let rc: CompactReader = CompactReader.new(wc.as_bytes())
+    let exc: ApplicationException = ApplicationException.read_compact(mut rc)?
+    assert exc.kind == .UnknownMethod && exc.message == "bad method" && rc.is_empty()
+}

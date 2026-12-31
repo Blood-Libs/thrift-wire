@@ -1,0 +1,11 @@
+/// Pure Blood implementation of Apache Thrift wire protocols (TBinaryProtocol & TCompactProtocol),
+/// Framed Transport, dynamic ThriftValue & Binary <-> Compact streaming transcoding,
+/// TApplicationException, and a complete `.thrift` IDL parser.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "thrift_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

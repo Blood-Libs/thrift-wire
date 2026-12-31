@@ -1,0 +1,174 @@
+/// Apache Thrift Framed Transport (`TFramedTransport`):
+/// 4-byte big-endian signed length prefix (`0 <= len <= max_frame_size`) followed by payload bytes.
+///
+/// Zero-copy `FrameReader` over `[u8]` and single-pass frame writers over `std.bytes.Bytes`.
+namespace thrift_wire
+
+/// Zero-copy, `@derive(Copy)` framed transport reader over `[u8]`.
+@derive(Copy)
+pub struct FrameReader {
+    priv data: [u8]
+    priv pos: u64
+    priv max_frame_size: u32
+}
+
+/// Create a `FrameReader` with Apache Thrift's default maximum frame size (`16,384,000` bytes).
+@inline(always)
+pub fn FrameReader.new(data: [u8]) -> FrameReader {
+    FrameReader {
+        data,
+        pos: 0u64,
+        max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+    }
+}
+
+/// Create a `FrameReader` with a custom maximum frame size (`0` disables the upper cap,
+/// still rejecting negative 32-bit lengths).
+@inline(always)
+pub fn FrameReader.with_max_size(data: [u8], max_frame_size: u32) -> FrameReader {
+    FrameReader {
+        data,
+        pos: 0u64,
+        max_frame_size,
+    }
+}
+
+/// Current byte offset within the framed byte stream.
+@inline(always)
+pub fn FrameReader.pos(r: FrameReader) -> u64 {
+    r.pos
+}
+
+/// Remaining unread bytes in the framed stream.
+@inline(always)
+@overflow(wrap)
+pub fn FrameReader.remaining(r: FrameReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+/// True iff all frames in the buffer have been consumed.
+@inline(always)
+pub fn FrameReader.is_empty(r: FrameReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Configured maximum frame payload size in bytes (`0` = unbounded up to `i32::MAX`).
+@inline(always)
+pub fn FrameReader.max_frame_size(r: FrameReader) -> u32 {
+    r.max_frame_size
+}
+
+/// Read the next length-prefixed frame payload as a zero-copy `[u8]` slice.
+/// Returns `.None` at exact EOF. Fails on truncated header/body, negative frame size, or
+/// frame size exceeding `max_frame_size`.
+@inline
+@overflow(wrap)
+pub fn FrameReader.read_frame(mut r: FrameReader) -> Option<[u8]> fails { ThriftError } {
+    let at: u64 = r.pos
+    let n: u64 = r.data.len()
+    if at >= n {
+        return .None
+    }
+    if n - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let raw_len: i32 = std.bytes.load_u32_be(r.data, at).to_i32()
+    if raw_len < 0i32 {
+        fail .NegativeSize { size: raw_len }
+    }
+    let frame_len: u64 = raw_len.to_u64()
+    if r.max_frame_size != 0u32 && frame_len > r.max_frame_size.to_u64() {
+        fail .SizeLimit { size: frame_len, limit: r.max_frame_size.to_u64() }
+    }
+    let payload_start: u64 = at + 4u64
+    if n - payload_start < frame_len {
+        fail .UnexpectedEof { offset: payload_start, needed: frame_len }
+    }
+    r.pos = payload_start + frame_len
+    .Some(r.data[payload_start..payload_start + frame_len])
+}
+
+/// Read exactly one complete frame from `data` with no trailing bytes.
+@inline
+pub fn read_single_frame(data: [u8], max_frame_size: u32) -> [u8] fails { ThriftError } {
+    if data.len() < 4u64 {
+        fail .UnexpectedEof { offset: 0u64, needed: 4u64 }
+    }
+    let raw_len: i32 = std.bytes.load_u32_be(data, 0u64).to_i32()
+    if raw_len < 0i32 {
+        fail .NegativeSize { size: raw_len }
+    }
+    let frame_len: u64 = raw_len.to_u64()
+    if max_frame_size != 0u32 && frame_len > max_frame_size.to_u64() {
+        fail .SizeLimit { size: frame_len, limit: max_frame_size.to_u64() }
+    }
+    let avail: u64 = data.len() - 4u64
+    if avail < frame_len {
+        fail .UnexpectedEof { offset: 4u64, needed: frame_len }
+    }
+    if avail > frame_len {
+        fail .TrailingBytes { remaining: avail - frame_len }
+    }
+    data[4u64..4u64 + frame_len]
+}
+
+/// Append a 4-byte BE length-prefixed frame to `out`, enforcing `max_frame_size` (`0` = up to `i32::MAX`).
+@inline
+pub fn write_frame(
+    mut out: std.bytes.Bytes,
+    payload: [u8],
+    max_frame_size: u32,
+) fails { ThriftError } {
+    let len: u64 = payload.len()
+    if len > 0x7FFF_FFFFu64 {
+        fail .SizeLimit { size: len, limit: 0x7FFF_FFFFu64 }
+    }
+    if max_frame_size != 0u32 && len > max_frame_size.to_u64() {
+        fail .SizeLimit { size: len, limit: max_frame_size.to_u64() }
+    }
+    out.push_u32_be(len.to_u32())
+    out.push_bytes(payload)
+}
+
+/// Encode `payload` as a standalone 4-byte BE framed byte vector using `DEFAULT_MAX_FRAME_SIZE`.
+@inline
+pub fn encode_frame(payload: [u8]) -> Vec<u8> fails { ThriftError } {
+    encode_frame_with_max(payload, DEFAULT_MAX_FRAME_SIZE)?
+}
+
+/// Encode `payload` as a standalone 4-byte BE framed byte vector with custom `max_frame_size`.
+@inline
+pub fn encode_frame_with_max(payload: [u8], max_frame_size: u32) -> Vec<u8> fails { ThriftError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len() + 4u64)
+    write_frame(mut out, payload, max_frame_size)?
+    out.into_vec()
+}
+
+/// Reserve a 4-byte big-endian frame length placeholder at the end of `out` and return its byte offset.
+/// Pair with `finish_frame_in_place` after writing the message body directly into `out`.
+@inline(always)
+pub fn begin_frame_in_place(mut out: std.bytes.Bytes) -> u64 {
+    let header_pos: u64 = out.len()
+    out.push_u32_be(0u32)
+    header_pos
+}
+
+/// Patch the 4-byte big-endian frame header previously reserved by `begin_frame_in_place`.
+@inline
+pub fn finish_frame_in_place(
+    mut out: std.bytes.Bytes,
+    header_pos: u64,
+    max_frame_size: u32,
+) fails { ThriftError } {
+    if out.len() < header_pos + 4u64 {
+        fail .UnexpectedEof { offset: out.len(), needed: 4u64 }
+    }
+    let payload_len: u64 = out.len() - (header_pos + 4u64)
+    if payload_len > 0x7FFF_FFFFu64 {
+        fail .SizeLimit { size: payload_len, limit: 0x7FFF_FFFFu64 }
+    }
+    if max_frame_size != 0u32 && payload_len > max_frame_size.to_u64() {
+        fail .SizeLimit { size: payload_len, limit: max_frame_size.to_u64() }
+    }
+    out.put_u32_be(header_pos, payload_len.to_u32())
+}

@@ -1,0 +1,436 @@
+/// Unit tests and zero-allocation budget proofs for Apache Thrift Compact Protocol (`compact.blood`).
+/// Includes canonical wire vectors from `doc/specs/thrift-compact-protocol.md` and
+/// `apache/thrift/lib/rs/src/protocol/compact.rs`.
+namespace thrift_wire
+
+priv fn compact_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "compact_message_begin_canonical_vectors" {
+    // ("bar", Reply, i32::MAX)
+    let w: CompactWriter = CompactWriter.new()
+    w.write_message_begin("bar", .Reply, 2147483647i32)?
+    let exp1: [u8; 11] = [
+        0x82u8, 0x41u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x07u8,
+        0x03u8, 0x62u8, 0x61u8, 0x72u8,
+    ]
+    assert compact_bytes_eq(w.as_bytes(), exp1)
+    let r1: CompactReader = CompactReader.new(w.as_bytes())
+    let h1: MessageHeader = r1.read_message_begin()?
+    assert h1.name == "bar" && h1.msg_type == .Reply && h1.seq_id == 2147483647i32 && r1.is_empty()
+
+    // ("foo", Call, 431)
+    w.clear()
+    w.write_message_begin("foo", .Call, 431i32)?
+    let exp2: [u8; 8] = [
+        0x82u8, 0x21u8,
+        0xAFu8, 0x03u8,
+        0x03u8, 0x66u8, 0x6Fu8, 0x6Fu8,
+    ]
+    assert compact_bytes_eq(w.as_bytes(), exp2)
+    let r2: CompactReader = CompactReader.new(w.as_bytes())
+    let h2: MessageHeader = r2.read_message_begin()?
+    assert h2.name == "foo" && h2.msg_type == .Call && h2.seq_id == 431i32
+
+    // Negative sequence number is non-ZigZag unsigned varint32 (0xFFFF_FFFF -> 5 bytes)
+    w.clear()
+    w.write_message_begin("neg", .Oneway, -1i32)?
+    let r3: CompactReader = CompactReader.new(w.as_bytes())
+    let h3: MessageHeader = r3.read_message_begin()?
+    assert h3.name == "neg" && h3.msg_type == .Oneway && h3.seq_id == -1i32
+}
+
+test "compact_varint_and_zigzag_spec_vectors" {
+    // Spec example: 50399 -> 0xDF 0x89 0x03
+    let w: CompactWriter = CompactWriter.new()
+    w.write_varint32(50399u32)
+    let exp_50399: [u8; 3] = [0xDFu8, 0x89u8, 0x03u8]
+    assert compact_bytes_eq(w.as_bytes(), exp_50399)
+    let r0: CompactReader = CompactReader.new(w.as_bytes())
+    assert r0.read_varint32()? == 50399u32
+
+    // ZigZag known mappings
+    assert zigzag_encode_i32(0i32) == 0u32
+    assert zigzag_encode_i32(-1i32) == 1u32
+    assert zigzag_encode_i32(1i32) == 2u32
+    assert zigzag_encode_i32(-2i32) == 3u32
+    assert zigzag_encode_i16(-32768i16) == 65535u16
+    assert zigzag_encode_i16(32767i16) == 65534u16
+    assert zigzag_decode_i64(zigzag_encode_i64(std.i64.MIN)) == std.i64.MIN
+    assert zigzag_decode_i64(zigzag_encode_i64(std.i64.MAX)) == std.i64.MAX
+
+    // Full boundary roundtrip on wire
+    w.clear()
+    w.write_i16(-32768i16)
+    w.write_i16(32767i16)
+    w.write_i32(-2147483648i32)
+    w.write_i32(2147483647i32)
+    w.write_i64(std.i64.MIN)
+    w.write_i64(std.i64.MAX)
+    w.write_i64(0i64)
+    w.write_i64(-1i64)
+
+    let r: CompactReader = CompactReader.new(w.as_bytes())
+    assert r.read_i16()? == -32768i16
+    assert r.read_i16()? == 32767i16
+    assert r.read_i32()? == -2147483648i32
+    assert r.read_i32()? == 2147483647i32
+    assert r.read_i64()? == std.i64.MIN
+    assert r.read_i64()? == std.i64.MAX
+    assert r.read_i64()? == 0i64
+    assert r.read_i64()? == -1i64
+    assert r.is_empty()
+
+    // Varint overflow (>5 bytes for u32, >10 bytes for u64)
+    let over6: [u8; 6] = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    let ro1: CompactReader = CompactReader.new(over6)
+    let got_ov32: bool = try {
+        let _ = ro1.read_varint32()?
+        false
+    } catch {
+        ThriftError.VarintOverflow { .. } => true,
+        _ => ?,
+    }
+    assert got_ov32
+}
+
+test "compact_delta_and_long_field_ids_canonical_vectors" {
+    // Vector 1: field 0 (long), field 4 (delta 4), field 9 (delta 5)
+    let w: CompactWriter = CompactWriter.new()
+    w.write_struct_begin()?
+    w.write_field_begin(.I8, 0i16)?
+    w.write_field_begin(.I16, 4i16)?
+    w.write_field_begin(.List, 9i16)?
+    w.write_field_stop()?
+    w.write_struct_end()?
+    let exp1: [u8; 5] = [0x03u8, 0x00u8, 0x44u8, 0x59u8, 0x00u8]
+    assert compact_bytes_eq(w.as_bytes(), exp1)
+
+    // Vector 2: mix of delta & long fields (1, 9, 1000, 2001, 2004)
+    w.clear()
+    w.write_struct_begin()?
+    w.write_field_begin(.I64, 1i16)?
+    w.write_field_begin(.I32, 9i16)?
+    w.write_field_begin(.Set, 1000i16)?
+    w.write_field_begin(.Set, 2001i16)?
+    w.write_field_begin(.Set, 2004i16)?
+    w.write_field_stop()?
+    w.write_struct_end()?
+    let exp2: [u8; 10] = [
+        0x16u8, 0x85u8, 0x0Au8, 0xD0u8, 0x0Fu8, 0x0Au8, 0xA2u8, 0x1Fu8, 0x3Au8, 0x00u8,
+    ]
+    assert compact_bytes_eq(w.as_bytes(), exp2)
+
+    // Delta == 15 boundary (official spec: 1..=15 uses short form 0xF0 | ct)
+    w.clear()
+    w.write_struct_begin()?
+    w.write_field_begin(.I32, 15i16)?
+    w.write_i32(99i32)
+    w.write_field_begin(.I32, 30i16)?
+    w.write_i32(-7i32)
+    // Negative field ID & descending ID use long form
+    w.write_field_begin(.I32, -2i16)?
+    w.write_i32(5i32)
+    w.write_field_stop()?
+    w.write_struct_end()?
+    assert w.as_bytes()[0u64] == 0xF5u8
+
+    let r: CompactReader = CompactReader.new(w.as_bytes())
+    r.read_struct_begin()?
+    let fa: FieldHeader = r.read_field_begin()?
+    assert fa.id == 15i16 && fa.field_type == .I32 && r.read_i32()? == 99i32
+    let fb: FieldHeader = r.read_field_begin()?
+    assert fb.id == 30i16 && fb.field_type == .I32 && r.read_i32()? == -7i32
+    let fc: FieldHeader = r.read_field_begin()?
+    assert fc.id == -2i16 && fc.field_type == .I32 && r.read_i32()? == 5i32
+    assert r.read_field_begin()?.is_stop()
+    r.read_struct_end()?
+}
+
+test "compact_nested_struct_stack_canonical_vectors" {
+    // Nested structs vector 0 from apache/thrift compact.rs
+    let w: CompactWriter = CompactWriter.new()
+    w.write_struct_begin()?
+    w.write_field_begin(.I64, 1i16)?
+    w.write_field_begin(.I32, 9i16)?
+    w.write_struct_begin()?
+    w.write_field_begin(.I8, 7i16)?
+    w.write_field_begin(.Double, 24i16)?
+    w.write_field_stop()?
+    w.write_struct_end()?
+    w.write_field_stop()?
+    w.write_struct_end()?
+    let exp: [u8; 7] = [0x16u8, 0x85u8, 0x73u8, 0x07u8, 0x30u8, 0x00u8, 0x00u8]
+    assert compact_bytes_eq(w.as_bytes(), exp)
+
+    // Verify outer field_id is restored after inner struct ends
+    w.clear()
+    w.write_struct_begin()?
+    w.write_field_begin(.Struct, 5i16)?
+    w.write_struct_begin()?
+    w.write_field_begin(.I32, 100i16)?
+    w.write_i32(1i32)
+    w.write_field_stop()?
+    w.write_struct_end()?
+    // Outer last_field_id must still be 5, so field 8 has delta 3 -> 0x35!
+    w.write_field_begin(.I32, 8i16)?
+    w.write_i32(2i32)
+    w.write_field_stop()?
+    w.write_struct_end()?
+
+    let r: CompactReader = CompactReader.new(w.as_bytes())
+    r.read_struct_begin()?
+    let outer1: FieldHeader = r.read_field_begin()?
+    assert outer1.id == 5i16 && outer1.field_type == .Struct
+    r.read_struct_begin()?
+    let inner1: FieldHeader = r.read_field_begin()?
+    assert inner1.id == 100i16 && r.read_i32()? == 1i32
+    assert r.read_field_begin()?.is_stop()
+    r.read_struct_end()?
+    let outer2: FieldHeader = r.read_field_begin()?
+    assert outer2.id == 8i16 && r.read_i32()? == 2i32
+    assert r.read_field_begin()?.is_stop()
+    r.read_struct_end()?
+    assert r.is_empty()
+}
+
+test "compact_inline_bool_fields_and_collection_bools" {
+    // Canonical bool field vector from compact.rs: ids 1(T), 9(F), 26(T), 45(F)
+    let w: CompactWriter = CompactWriter.new()
+    w.write_struct_begin()?
+    w.write_field_begin(.Bool, 1i16)?
+    w.write_bool(true)
+    w.write_field_end()?
+    w.write_bool_field(9i16, false)?
+    w.write_field_begin(.Bool, 26i16)?
+    w.write_bool(true)
+    w.write_field_end()?
+    w.write_bool_field(45i16, false)?
+    w.write_field_stop()?
+    w.write_struct_end()?
+    let exp: [u8; 7] = [0x11u8, 0x82u8, 0x01u8, 0x34u8, 0x02u8, 0x5Au8, 0x00u8]
+    assert compact_bytes_eq(w.as_bytes(), exp)
+
+    let r: CompactReader = CompactReader.new(w.as_bytes())
+    r.read_struct_begin()?
+    let f1: FieldHeader = r.read_field_begin()?
+    assert f1.id == 1i16 && f1.field_type == .Bool && r.read_bool()? == true
+    let f2: FieldHeader = r.read_field_begin()?
+    assert f2.id == 9i16 && f2.field_type == .Bool && r.read_bool()? == false
+    let f3: FieldHeader = r.read_field_begin()?
+    assert f3.id == 26i16 && f3.field_type == .Bool && r.read_bool()? == true
+    let f4: FieldHeader = r.read_field_begin()?
+    assert f4.id == 45i16 && f4.field_type == .Bool && r.read_bool()? == false
+    assert r.read_field_begin()?.is_stop()
+    r.read_struct_end()?
+
+    // List of bools: element type 0x01, values 1=true, 2=false; reader also accepts elem type 0x02 and value 0x00
+    w.clear()
+    w.write_list_begin(.Bool, 3u32)?
+    w.write_bool(true)
+    w.write_bool(false)
+    w.write_bool(true)
+    let exp_lb: [u8; 4] = [0x31u8, 0x01u8, 0x02u8, 0x01u8]
+    assert compact_bytes_eq(w.as_bytes(), exp_lb)
+
+    let legacy_lb: [u8; 4] = [0x32u8, 0x01u8, 0x00u8, 0x02u8]
+    let rl: CompactReader = CompactReader.new(legacy_lb)
+    let lh: ListHeader = rl.read_list_begin()?
+    assert lh.elem_type == .Bool && lh.size == 3u32
+    assert rl.read_bool()? == true
+    assert rl.read_bool()? == false
+    assert rl.read_bool()? == false
+
+    // Pending bool error guard
+    w.clear()
+    w.write_struct_begin()?
+    w.write_field_begin(.Bool, 3i16)?
+    let got_pending: bool = try {
+        w.write_field_stop()?
+        false
+    } catch {
+        ThriftError.PendingBoolField { field_id } => field_id == 3i16,
+        _ => ?,
+    }
+    assert got_pending
+}
+
+test "compact_list_set_map_headers_and_double_le_vs_binary_be" {
+    let w: CompactWriter = CompactWriter.new()
+    // Small list (4 x I64) -> [0x46]
+    w.write_list_begin(.I64, 4u32)?
+    assert compact_bytes_eq(w.as_bytes(), [0x46u8])
+
+    // Large list (9999 x List) -> [0xF9, 0x8F, 0x4E]
+    w.clear()
+    w.write_list_begin(.List, 9999u32)?
+    assert compact_bytes_eq(w.as_bytes(), [0xF9u8, 0x8Fu8, 0x4Eu8])
+
+    // Large set (23891 x Double) -> [0xF7, 0xD3, 0xBA, 0x01]
+    w.clear()
+    w.write_set_begin(.Double, 23891u32)?
+    assert compact_bytes_eq(w.as_bytes(), [0xF7u8, 0xD3u8, 0xBAu8, 0x01u8])
+
+    // Empty map -> [0x00]
+    w.clear()
+    w.write_map_begin(.String, .I32, 0u32)?
+    assert compact_bytes_eq(w.as_bytes(), [0x00u8])
+    let rm0: CompactReader = CompactReader.new(w.as_bytes())
+    let mh0: MapHeader = rm0.read_map_begin()?
+    assert mh0.size == 0u32 && mh0.key_type == .Stop && mh0.value_type == .Stop
+
+    // Non-empty map (2 x String -> I64) -> [0x02, 0x86]
+    w.clear()
+    w.write_map_begin(.String, .I64, 2u32)?
+    assert compact_bytes_eq(w.as_bytes(), [0x02u8, 0x86u8])
+
+    // Double endianness check: Compact uses LITTLE-ENDIAN, Binary uses BIG-ENDIAN
+    let sample: f64 = -123.456789
+    let wb: BinaryWriter = BinaryWriter.new()
+    wb.write_double(sample)
+    let wc: CompactWriter = CompactWriter.new()
+    wc.write_double(sample)
+    let bb: [u8] = wb.as_bytes()
+    let cb: [u8] = wc.as_bytes()
+    assert bb.len() == 8u64 && cb.len() == 8u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        assert cb[i] == bb[7u64 - i]
+        i += 1u64
+    }
+    let rc: CompactReader = CompactReader.new(cb)
+    assert std.f64.to_bits(rc.read_double()?) == std.f64.to_bits(sample)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compact_zero_alloc_nested_and_skip(data: [u8]) -> i64 fails { ThriftError } {
+    let r: CompactReader = CompactReader.new(data)
+    let hdr: MessageHeaderView = r.read_message_begin_view()?
+    let acc: i64 = hdr.seq_id.to_i64() + hdr.name_len.to_i64()
+    r.read_struct_begin()?
+    loop {
+        let fh: FieldHeader = r.read_field_begin()?
+        if fh.is_stop() { break }
+        if fh.id == 1i16 {
+            acc += if r.read_bool()? { 10i64 } else { 0i64 }
+        } else if fh.id == 2i16 {
+            r.read_struct_begin()?
+            loop {
+                let inner: FieldHeader = r.read_field_begin()?
+                if inner.is_stop() { break }
+                if inner.id == 1i16 {
+                    acc += r.read_i32()?.to_i64()
+                } else {
+                    r.skip_field(inner.field_type)?
+                }
+            }
+            r.read_struct_end()?
+        } else {
+            r.skip_field(fh.field_type)?
+        }
+    }
+    r.read_struct_end()?
+    acc
+}
+
+test "compact_reader_zero_heap_allocs_budget" {
+    let w: CompactWriter = CompactWriter.new()
+    w.write_message_begin("exec", .Call, 5i32)?
+    w.write_struct_begin()?
+    w.write_bool_field(1i16, true)?
+    w.write_field_begin(.Struct, 2i16)?
+    w.write_struct_begin()?
+    w.write_field_begin(.I32, 1i16)?
+    w.write_i32(-30i32)
+    w.write_bool_field(2i16, false)?
+    w.write_field_begin(.List, 3i16)?
+    w.write_list_begin(.Bool, 2u32)?
+    w.write_bool(true)
+    w.write_bool(false)
+    w.write_field_stop()?
+    w.write_struct_end()?
+    w.write_field_begin(.Map, 50i16)?
+    w.write_map_begin(.String, .I64, 1u32)?
+    w.write_string("skip_me")?
+    w.write_i64(99999i64)
+    w.write_field_stop()?
+    w.write_struct_end()?
+
+    let got: i64 = compact_zero_alloc_nested_and_skip(w.as_bytes())?
+    // seq(5) + "exec"(4) + bool(10) + (-30) = -11
+    assert got == -11i64
+}
+
+test "compact_error_guards_header_bool_overflow_and_stack" {
+    // Bad protocol ID
+    let r1: CompactReader = CompactReader.new([0x81u8, 0x21u8])
+    let bad_pid: bool = try {
+        let _ = r1.read_message_begin()?
+        false
+    } catch {
+        ThriftError.InvalidCompactHeader { protocol_id, .. } => protocol_id == 0x81u8,
+        _ => ?,
+    }
+    assert bad_pid
+
+    // Bad version
+    let r2: CompactReader = CompactReader.new([0x82u8, 0x22u8])
+    let bad_ver: bool = try {
+        let _ = r2.read_message_begin()?
+        false
+    } catch {
+        ThriftError.InvalidCompactHeader { version, .. } => version == 2u8,
+        _ => ?,
+    }
+    assert bad_ver
+
+    // Invalid collection bool byte (0x03)
+    let r3: CompactReader = CompactReader.new([0x03u8])
+    let bad_bool: bool = try {
+        let _ = r3.read_bool()?
+        false
+    } catch {
+        ThriftError.InvalidBool { raw } => raw == 3u8,
+        _ => ?,
+    }
+    assert bad_bool
+
+    // Field ID delta overflow: field 32765 (long form), then delta +10 -> overflow > 32767
+    let w: CompactWriter = CompactWriter.new()
+    w.write_struct_begin()?
+    w.write_field_begin(.I8, 32765i16)?
+    w.write_i8(1i8)
+    let raw: Vec<u8> = w.into_vec()
+    raw.push(0xA3u8) // delta 10, type I8 -> 32765 + 10 = 32775 > 32767
+    let r4: CompactReader = CompactReader.new(raw.view_of())
+    r4.read_struct_begin()?
+    let _ = r4.read_field_begin()?
+    let _ = r4.read_i8()?
+    let got_fid_ov: bool = try {
+        let _ = r4.read_field_begin()?
+        false
+    } catch {
+        ThriftError.FieldIdOverflow { last_id, delta } => last_id == 32765i16 && delta == 10u8,
+        _ => ?,
+    }
+    assert got_fid_ov
+
+    // Stack underflow on read_struct_end
+    let r5: CompactReader = CompactReader.new([])
+    let got_uf: bool = try {
+        r5.read_struct_end()?
+        false
+    } catch {
+        ThriftError.StackUnderflow => true,
+        _ => ?,
+    }
+    assert got_uf
+}

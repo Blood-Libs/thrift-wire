@@ -1,0 +1,1008 @@
+/// Apache Thrift Compact Protocol (`TCompactProtocol`) zero-copy reader and single-pass writer.
+///
+/// Conforms byte-for-byte with `doc/specs/thrift-compact-protocol.md`:
+/// - Protocol ID `0x82`, version `1`, message type bits `[7:5]`, unsigned ULEB128 `seq_id`
+/// - ULEB128 varints (`u32`/`u64`) and branchless ZigZag (`i16`/`i32`/`i64`)
+/// - Field ID delta encoding (`delta 1..=15` inline in high nibble, otherwise `0x00 | ct` + ZigZag `i16`)
+/// - Inline boolean field values (`BoolTrue = 1` / `BoolFalse = 2` with zero payload bytes)
+/// - Collection boolean elements (`1` = true, `2` = false; reader also accepts `0` = false)
+/// - Inline 64-entry struct stack (`[i16; 64]`, zero heap allocations!)
+/// - Compact List/Set headers (`0..=14` inline nibble, `0xF` + varint32 for `>= 15`)
+/// - Compact Map headers (`0x00` for empty, varint32 + `(ktype << 4) | vtype` for non-empty)
+/// - IEEE-754 **little-endian** `f64` (per `thrift-compact-protocol.md`) and 16-byte network UUID
+namespace thrift_wire
+
+// ---------------------------------------------------------------------------
+// CompactReader (zero-copy @derive(Copy) cursor with inline [i16; 64] stack)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy reader for Apache Thrift Compact Protocol payloads.
+/// Uses an inline `[i16; 64]` field-ID stack so nested structs allocate zero heap memory
+/// (non-`Copy` because of its 192-byte inline stack; borrow/pass `mut` with zero stack copies).
+pub struct CompactReader {
+    priv data: [u8]
+    priv pos: u64
+    priv last_field_id: i16
+    priv field_stack: [i16; 64]
+    priv stack_len: u32
+    priv pending_bool: u8
+    priv limits: Limits
+}
+
+/// Create a `CompactReader` with default Apache Thrift safety limits.
+@inline(always)
+pub fn CompactReader.new(data: [u8]) -> CompactReader {
+    CompactReader {
+        data,
+        pos: 0u64,
+        last_field_id: 0i16,
+        field_stack: [0i16; 64],
+        stack_len: 0u32,
+        pending_bool: 0u8,
+        limits: Limits.default(),
+    }
+}
+
+/// Create a `CompactReader` with custom safety limits.
+@inline(always)
+pub fn CompactReader.with_limits(data: [u8], limits: Limits) -> CompactReader {
+    CompactReader {
+        data,
+        pos: 0u64,
+        last_field_id: 0i16,
+        field_stack: [0i16; 64],
+        stack_len: 0u32,
+        pending_bool: 0u8,
+        limits,
+    }
+}
+
+/// Current byte offset within the input slice.
+@inline(always)
+pub fn CompactReader.pos(r: CompactReader) -> u64 {
+    r.pos
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.remaining(r: CompactReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+/// True iff all bytes have been consumed.
+@inline(always)
+pub fn CompactReader.is_empty(r: CompactReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Borrow the full underlying byte slice.
+@inline(always)
+pub fn CompactReader.source(r: CompactReader) -> [u8] {
+    r.data
+}
+
+/// Current struct nesting depth.
+@inline(always)
+pub fn CompactReader.depth(r: CompactReader) -> u32 {
+    r.stack_len
+}
+
+/// Active limits configuration.
+@inline(always)
+pub fn CompactReader.limits(r: CompactReader) -> Limits {
+    r.limits
+}
+
+/// Read one unsigned byte.
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_u8(mut r: CompactReader) -> u8 fails { ThriftError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let v: u8 = r.data[at]
+    r.pos = at + 1u64
+    v
+}
+
+/// Read an unsigned ULEB128 32-bit varint (1..=5 bytes) with single-byte fast path.
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_varint32(mut r: CompactReader) -> u32 fails { ThriftError } {
+    let at: u64 = r.pos
+    let n: u64 = r.data.len()
+    if at >= n {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let b0: u8 = r.data[at]
+    if b0 < 0x80u8 {
+        r.pos = at + 1u64
+        return b0.to_u32()
+    }
+    r.read_varint32_slow(at, b0)?
+}
+
+@cold
+@overflow(wrap)
+priv fn CompactReader.read_varint32_slow(mut r: CompactReader, start: u64, b0: u8) -> u32 fails { ThriftError } {
+    let n: u64 = r.data.len()
+    let at: u64 = start + 1u64
+    let res: u32 = (b0 & 0x7Fu8).to_u32()
+    let shift: u32 = 7u32
+    while shift < 35u32 {
+        if at >= n {
+            fail .UnexpectedEof { offset: at, needed: 1u64 }
+        }
+        let b: u8 = r.data[at]
+        at += 1u64
+        res |= (b & 0x7Fu8).to_u32() << shift
+        if b < 0x80u8 {
+            r.pos = at
+            return res
+        }
+        shift += 7u32
+    }
+    fail .VarintOverflow { offset: start }
+}
+
+/// Read an unsigned ULEB128 64-bit varint (1..=10 bytes) with single-byte fast path.
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_varint64(mut r: CompactReader) -> u64 fails { ThriftError } {
+    let at: u64 = r.pos
+    let n: u64 = r.data.len()
+    if at >= n {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let b0: u8 = r.data[at]
+    if b0 < 0x80u8 {
+        r.pos = at + 1u64
+        return b0.to_u64()
+    }
+    r.read_varint64_slow(at, b0)?
+}
+
+@cold
+@overflow(wrap)
+priv fn CompactReader.read_varint64_slow(mut r: CompactReader, start: u64, b0: u8) -> u64 fails { ThriftError } {
+    let n: u64 = r.data.len()
+    let at: u64 = start + 1u64
+    let res: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    while shift < 70u64 {
+        if at >= n {
+            fail .UnexpectedEof { offset: at, needed: 1u64 }
+        }
+        let b: u8 = r.data[at]
+        at += 1u64
+        res |= (b & 0x7Fu8).to_u64() << shift
+        if b < 0x80u8 {
+            r.pos = at
+            return res
+        }
+        shift += 7u64
+    }
+    fail .VarintOverflow { offset: start }
+}
+
+/// Read a boolean value: consumes the inline header bit for struct fields,
+/// or reads a 1-byte collection element (`1` -> `true`, `0` or `2` -> `false`).
+@inline(always)
+pub fn CompactReader.read_bool(mut r: CompactReader) -> bool fails { ThriftError } {
+    let pb: u8 = r.pending_bool
+    if pb != 0u8 {
+        r.pending_bool = 0u8
+        return pb == 1u8
+    }
+    let b: u8 = r.read_u8()?
+    if b == 1u8 {
+        true
+    } else if b == 2u8 || b == 0u8 {
+        false
+    } else {
+        fail .InvalidBool { raw: b }
+    }
+}
+
+/// Read a signed 8-bit integer.
+@inline(always)
+pub fn CompactReader.read_i8(mut r: CompactReader) -> i8 fails { ThriftError } {
+    r.read_u8()?.to_i8()
+}
+
+/// Read a ZigZag + ULEB128 signed 16-bit integer.
+@inline(always)
+pub fn CompactReader.read_i16(mut r: CompactReader) -> i16 fails { ThriftError } {
+    zigzag_decode_i32(r.read_varint32()?).to_i16()
+}
+
+/// Read a ZigZag + ULEB128 signed 32-bit integer.
+@inline(always)
+pub fn CompactReader.read_i32(mut r: CompactReader) -> i32 fails { ThriftError } {
+    zigzag_decode_i32(r.read_varint32()?)
+}
+
+/// Read a ZigZag + ULEB128 signed 64-bit integer.
+@inline(always)
+pub fn CompactReader.read_i64(mut r: CompactReader) -> i64 fails { ThriftError } {
+    zigzag_decode_i64(r.read_varint64()?)
+}
+
+/// Read an IEEE-754 **little-endian** 64-bit float (`double`), per `thrift-compact-protocol.md`.
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_double(mut r: CompactReader) -> f64 fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let bits: u64 = std.bytes.load_u64_le(r.data, at)
+    r.pos = at + 8u64
+    std.f64.from_bits(bits)
+}
+
+/// Read a 16-byte network-order UUID (no length prefix).
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_uuid(mut r: CompactReader) -> Uuid fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 16u64 {
+        fail .UnexpectedEof { offset: at, needed: 16u64 }
+    }
+    let hi: u64 = std.bytes.load_u64_be(r.data, at)
+    let lo: u64 = std.bytes.load_u64_be(r.data, at + 8u64)
+    r.pos = at + 16u64
+    Uuid { hi, lo }
+}
+
+/// Read and validate an unsigned ULEB128 binary/string byte length.
+@inline(always)
+priv fn CompactReader.read_binary_len(mut r: CompactReader) -> u64 fails { ThriftError } {
+    let raw: u32 = r.read_varint32()?
+    let len: u64 = raw.to_u64()
+    r.limits.check_string_len(len)?
+    len
+}
+
+/// Borrow the next varint-length-prefixed binary payload as a zero-copy slice.
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_bytes_view(mut r: CompactReader) -> [u8] fails { ThriftError } {
+    let len: u64 = r.read_binary_len()?
+    let at: u64 = r.pos
+    if r.data.len() - at < len {
+        fail .UnexpectedEof { offset: at, needed: len }
+    }
+    r.pos = at + len
+    r.data[at..at + len]
+}
+
+/// Read the next varint-length-prefixed binary payload into an owned `Vec<u8>`.
+@inline
+pub fn CompactReader.read_bytes(mut r: CompactReader) -> Vec<u8> fails { ThriftError } {
+    let s: [u8] = r.read_bytes_view()?
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// Borrow the next varint-length-prefixed UTF-8 string bytes without heap allocation, validating UTF-8.
+@inline
+@overflow(wrap)
+pub fn CompactReader.read_str_view(mut r: CompactReader) -> [u8] fails { ThriftError } {
+    let start_pos: u64 = r.pos
+    let s: [u8] = r.read_bytes_view()?
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { at } => {
+            r.pos = start_pos
+            fail .InvalidUtf8 { at }
+        },
+    }
+    s
+}
+
+/// Read the next varint-length-prefixed UTF-8 string into an owned `str`.
+@inline
+pub fn CompactReader.read_string(mut r: CompactReader) -> str fails { ThriftError } {
+    let s: [u8] = r.read_bytes_view()?
+    std.bytes.to_str(s) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Read a Compact Protocol RPC message header without allocating the method name.
+@inline
+@overflow(wrap)
+pub fn CompactReader.read_message_begin_view(mut r: CompactReader) -> MessageHeaderView fails { ThriftError } {
+    let protocol_id: u8 = r.read_u8()?
+    if protocol_id != COMPACT_PROTOCOL_ID {
+        fail .InvalidCompactHeader { protocol_id, version: 0u8 }
+    }
+    let type_and_ver: u8 = r.read_u8()?
+    let version: u8 = type_and_ver & COMPACT_VERSION_MASK
+    if version != COMPACT_VERSION {
+        fail .InvalidCompactHeader { protocol_id, version }
+    }
+    let msg_type: MessageType = MessageType.from_u8(type_and_ver >> 5u8)?
+    let seq_id: i32 = r.read_varint32()?.to_i32()
+    let name_len: u64 = r.read_binary_len()?
+    let name_start: u64 = r.pos
+    if r.data.len() - name_start < name_len {
+        fail .UnexpectedEof { offset: name_start, needed: name_len }
+    }
+    std.bytes.validate_utf8(r.data[name_start..name_start + name_len]) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    r.pos = name_start + name_len
+    r.last_field_id = 0i16
+    r.pending_bool = 0u8
+    MessageHeaderView { name_start, name_len, msg_type, seq_id }
+}
+
+/// Read a Compact Protocol RPC message header with owned method name.
+@inline
+pub fn CompactReader.read_message_begin(mut r: CompactReader) -> MessageHeader fails { ThriftError } {
+    let view: MessageHeaderView = r.read_message_begin_view()?
+    let name: str = std.bytes.to_str(r.data[view.name_start..view.name_start + view.name_len]) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    MessageHeader {
+        name,
+        msg_type: view.msg_type,
+        seq_id: view.seq_id,
+    }
+}
+
+/// Finish reading a Compact Protocol message (no-op on the wire).
+@inline(always)
+pub fn CompactReader.read_message_end(mut r: CompactReader) {
+    let _ = r.pos
+}
+
+/// Begin reading a nested Compact struct: pushes `last_field_id` onto the inline `[i16; 64]` stack.
+@inline(always)
+pub fn CompactReader.read_struct_begin(mut r: CompactReader) fails { ThriftError } {
+    let cap: u32 = if r.limits.max_depth != 0u32 && r.limits.max_depth < 64u32 {
+        r.limits.max_depth
+    } else {
+        64u32
+    }
+    if r.stack_len >= cap {
+        fail .DepthLimit { max_depth: cap }
+    }
+    r.field_stack[r.stack_len.to_u64()] = r.last_field_id
+    r.stack_len += 1u32
+    r.last_field_id = 0i16
+}
+
+/// End reading a Compact struct: restores `last_field_id` from the inline stack.
+@inline(always)
+pub fn CompactReader.read_struct_end(mut r: CompactReader) fails { ThriftError } {
+    if r.stack_len == 0u32 {
+        fail .StackUnderflow
+    }
+    r.stack_len -= 1u32
+    r.last_field_id = r.field_stack[r.stack_len.to_u64()]
+}
+
+/// Read the next Compact struct field header (decodes delta `1..=15` or long ZigZag `i16`,
+/// and caches inline boolean field values for the immediately following `read_bool`).
+@inline(always)
+@overflow(wrap)
+pub fn CompactReader.read_field_begin(mut r: CompactReader) -> FieldHeader fails { ThriftError } {
+    let b: u8 = r.read_u8()?
+    if b == 0u8 {
+        return FieldHeader { field_type: .Stop, id: 0i16 }
+    }
+    let delta: u8 = b >> 4u8
+    let ct: u8 = b & 0x0Fu8
+    let field_type: TType = if ct == 1u8 {
+        r.pending_bool = 1u8
+        .Bool
+    } else if ct == 2u8 {
+        r.pending_bool = 2u8
+        .Bool
+    } else {
+        TType.from_compact_u8(ct)?
+    }
+    if delta != 0u8 {
+        let sum: i32 = r.last_field_id.to_i32() + delta.to_i32()
+        if sum > 32767i32 {
+            fail .FieldIdOverflow { last_id: r.last_field_id, delta }
+        }
+        r.last_field_id = sum.to_i16()
+    } else {
+        r.last_field_id = r.read_i16()?
+    }
+    FieldHeader { field_type, id: r.last_field_id }
+}
+
+/// Finish reading a field (no-op on the wire).
+@inline(always)
+pub fn CompactReader.read_field_end(mut r: CompactReader) {
+    let _ = r.pos
+}
+
+/// Read shared Compact List/Set header (`0..=14` inline high nibble, or `0xF` + varint32).
+@inline(always)
+priv fn CompactReader.read_list_set_header(mut r: CompactReader) -> (TType, u32) fails { ThriftError } {
+    let header: u8 = r.read_u8()?
+    let elem_type: TType = TType.from_compact_collection_u8(header & 0x0Fu8)?
+    let nibble: u8 = header >> 4u8
+    let size: u32 = if nibble != 15u8 {
+        nibble.to_u32()
+    } else {
+        let raw: u32 = r.read_varint32()?
+        if raw > 0x7FFF_FFFFu32 {
+            fail .NegativeSize { size: raw.to_i32() }
+        }
+        raw
+    }
+    r.limits.check_container(size.to_u64(), elem_type.min_compact_size())?
+    (elem_type, size)
+}
+
+/// Read a Compact Protocol list header.
+@inline(always)
+pub fn CompactReader.read_list_begin(mut r: CompactReader) -> ListHeader fails { ThriftError } {
+    let (elem_type, size) = r.read_list_set_header()?
+    ListHeader { elem_type, size }
+}
+
+/// Finish reading a list (no-op on the wire).
+@inline(always)
+pub fn CompactReader.read_list_end(mut r: CompactReader) {
+    let _ = r.pos
+}
+
+/// Read a Compact Protocol set header.
+@inline(always)
+pub fn CompactReader.read_set_begin(mut r: CompactReader) -> SetHeader fails { ThriftError } {
+    let (elem_type, size) = r.read_list_set_header()?
+    SetHeader { elem_type, size }
+}
+
+/// Finish reading a set (no-op on the wire).
+@inline(always)
+pub fn CompactReader.read_set_end(mut r: CompactReader) {
+    let _ = r.pos
+}
+
+/// Read a Compact Protocol map header (`0x00` for empty; varint32 + `(ktype << 4) | vtype` otherwise).
+@inline(always)
+pub fn CompactReader.read_map_begin(mut r: CompactReader) -> MapHeader fails { ThriftError } {
+    let raw: u32 = r.read_varint32()?
+    if raw == 0u32 {
+        return MapHeader { key_type: .Stop, value_type: .Stop, size: 0u32 }
+    }
+    if raw > 0x7FFF_FFFFu32 {
+        fail .NegativeSize { size: raw.to_i32() }
+    }
+    let type_byte: u8 = r.read_u8()?
+    let key_type: TType = TType.from_compact_collection_u8(type_byte >> 4u8)?
+    let value_type: TType = TType.from_compact_collection_u8(type_byte & 0x0Fu8)?
+    let min_entry: u64 = key_type.min_compact_size() + value_type.min_compact_size()
+    r.limits.check_container(raw.to_u64(), min_entry)?
+    MapHeader { key_type, value_type, size: raw }
+}
+
+/// Finish reading a map (no-op on the wire).
+@inline(always)
+pub fn CompactReader.read_map_end(mut r: CompactReader) {
+    let _ = r.pos
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn CompactReader.skip_raw(mut r: CompactReader, n: u64) fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < n {
+        fail .UnexpectedEof { offset: at, needed: n }
+    }
+    r.pos = at + n
+}
+
+/// Skip a varint32 or varint64 without decoding ZigZag.
+@inline(always)
+@overflow(wrap)
+priv fn CompactReader.skip_varint(mut r: CompactReader, max_bytes: u32) fails { ThriftError } {
+    let start: u64 = r.pos
+    let at: u64 = start
+    let n: u64 = r.data.len()
+    let i: u32 = 0u32
+    while i < max_bytes {
+        if at >= n {
+            fail .UnexpectedEof { offset: at, needed: 1u64 }
+        }
+        let b: u8 = r.data[at]
+        at += 1u64
+        if b < 0x80u8 {
+            r.pos = at
+            return
+        }
+        i += 1u32
+    }
+    fail .VarintOverflow { offset: start }
+}
+
+/// Recursively skip an unknown Compact field of type `field_type` using the reader's configured max depth.
+/// Performs zero heap allocations and skips fixed-width collections in O(1).
+@inline
+pub fn CompactReader.skip_field(mut r: CompactReader, field_type: TType) fails { ThriftError } {
+    let d: u32 = if r.limits.max_depth == 0u32 { DEFAULT_MAX_DEPTH } else { r.limits.max_depth }
+    r.skip_field_with_depth(field_type, d)?
+}
+
+/// Recursively skip an unknown Compact field of type `field_type` up to `max_depth` nesting levels.
+pub fn CompactReader.skip_field_with_depth(
+    mut r: CompactReader,
+    field_type: TType,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    match field_type {
+        .Bool => {
+            let _ = r.read_bool()?
+        },
+        .I8 => r.skip_raw(1u64)?,
+        .I16 | .I32 => r.skip_varint(5u32)?,
+        .I64 => r.skip_varint(10u32)?,
+        .Double => r.skip_raw(8u64)?,
+        .Uuid => r.skip_raw(16u64)?,
+        .String => {
+            let len: u64 = r.read_binary_len()?
+            r.skip_raw(len)?
+        },
+        .Struct => {
+            r.read_struct_begin()?
+            let next_depth: u32 = max_depth - 1u32
+            loop {
+                let fh: FieldHeader = r.read_field_begin()?
+                if fh.field_type == .Stop {
+                    break
+                }
+                r.skip_field_with_depth(fh.field_type, next_depth)?
+            }
+            r.read_struct_end()?
+        },
+        .List => {
+            let lh: ListHeader = r.read_list_begin()?
+            let fixed: u64 = lh.elem_type.compact_fixed_elem_size()
+            if fixed != 0u64 && lh.elem_type != .Bool {
+                r.skip_raw(lh.size.to_u64() * fixed)?
+            } else {
+                let next_depth: u32 = max_depth - 1u32
+                let i: u32 = 0u32
+                while i < lh.size {
+                    r.skip_field_with_depth(lh.elem_type, next_depth)?
+                    i += 1u32
+                }
+            }
+        },
+        .Set => {
+            let sh: SetHeader = r.read_set_begin()?
+            let fixed: u64 = sh.elem_type.compact_fixed_elem_size()
+            if fixed != 0u64 && sh.elem_type != .Bool {
+                r.skip_raw(sh.size.to_u64() * fixed)?
+            } else {
+                let next_depth: u32 = max_depth - 1u32
+                let i: u32 = 0u32
+                while i < sh.size {
+                    r.skip_field_with_depth(sh.elem_type, next_depth)?
+                    i += 1u32
+                }
+            }
+        },
+        .Map => {
+            let mh: MapHeader = r.read_map_begin()?
+            let kf: u64 = mh.key_type.compact_fixed_elem_size()
+            let vf: u64 = mh.value_type.compact_fixed_elem_size()
+            if mh.size > 0u32 && kf != 0u64 && vf != 0u64 && mh.key_type != .Bool && mh.value_type != .Bool {
+                r.skip_raw(mh.size.to_u64() * (kf + vf))?
+            } else {
+                let next_depth: u32 = max_depth - 1u32
+                let i: u32 = 0u32
+                while i < mh.size {
+                    r.skip_field_with_depth(mh.key_type, next_depth)?
+                    r.skip_field_with_depth(mh.value_type, next_depth)?
+                    i += 1u32
+                }
+            }
+        },
+        other => fail .InvalidFieldType { raw: other.to_binary_u8() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CompactWriter (single-pass writer over std.bytes.Bytes with inline stack)
+// ---------------------------------------------------------------------------
+
+/// Single-pass Apache Thrift Compact Protocol encoder writing directly into a reusable `std.bytes.Bytes`.
+/// Uses an inline `[i16; 64]` struct stack and direct varint emission (no temporary buffers).
+pub struct CompactWriter {
+    priv buf: std.bytes.Bytes
+    priv last_field_id: i16
+    priv field_stack: [i16; 64]
+    priv stack_len: u32
+    priv pending_bool_has: bool
+    priv pending_bool_id: i16
+    priv max_depth: u32
+}
+
+/// Create a `CompactWriter` with default capacity and recursion limit (`64`).
+@inline
+pub fn CompactWriter.new() -> CompactWriter {
+    CompactWriter {
+        buf: std.bytes.Bytes.new(),
+        last_field_id: 0i16,
+        field_stack: [0i16; 64],
+        stack_len: 0u32,
+        pending_bool_has: false,
+        pending_bool_id: 0i16,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Create a `CompactWriter` pre-allocated with `cap` bytes.
+@inline
+pub fn CompactWriter.with_capacity(cap: u64) -> CompactWriter {
+    CompactWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        last_field_id: 0i16,
+        field_stack: [0i16; 64],
+        stack_len: 0u32,
+        pending_bool_has: false,
+        pending_bool_id: 0i16,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Create a `CompactWriter` with explicit capacity and max nesting depth (`<= 64`).
+@inline
+pub fn CompactWriter.with_options(cap: u64, max_depth: u32) -> CompactWriter {
+    let clamped: u32 = if max_depth == 0u32 || max_depth > 64u32 { 64u32 } else { max_depth }
+    CompactWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        last_field_id: 0i16,
+        field_stack: [0i16; 64],
+        stack_len: 0u32,
+        pending_bool_has: false,
+        pending_bool_id: 0i16,
+        max_depth: clamped,
+    }
+}
+
+/// Reset written bytes and struct stack while retaining buffer capacity for zero-alloc reuse.
+@inline(always)
+pub fn CompactWriter.clear(mut w: CompactWriter) {
+    w.buf.clear()
+    w.last_field_id = 0i16
+    w.stack_len = 0u32
+    w.pending_bool_has = false
+    w.pending_bool_id = 0i16
+}
+
+/// Number of encoded bytes currently buffered.
+@inline(always)
+pub fn CompactWriter.len(w: CompactWriter) -> u64 {
+    w.buf.len()
+}
+
+/// True iff no bytes have been written.
+@inline(always)
+pub fn CompactWriter.is_empty(w: CompactWriter) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrow the encoded bytes without copying.
+@inline(always)
+pub fn CompactWriter.as_bytes(w: CompactWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return the encoded bytes as a `Vec<u8>` without copying.
+@inline
+pub fn CompactWriter.into_vec(move w: CompactWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Consume the writer and return the underlying `std.bytes.Bytes`.
+@inline
+pub fn CompactWriter.into_bytes(move w: CompactWriter) -> std.bytes.Bytes {
+    w.buf
+}
+
+/// Reserve at least `extra` additional bytes of capacity.
+@inline(always)
+pub fn CompactWriter.reserve(mut w: CompactWriter, extra: u64) {
+    w.buf.reserve(extra)
+}
+
+/// Write an unsigned ULEB128 32-bit varint directly to `buf` with single-byte fast path.
+@inline(always)
+@overflow(wrap)
+pub fn CompactWriter.write_varint32(mut w: CompactWriter, val: u32) {
+    if val < 0x80u32 {
+        w.buf.push_byte(val.to_u8())
+        return
+    }
+    let n: u32 = val
+    while n >= 0x80u32 {
+        w.buf.push_byte((n.to_u8() & 0x7Fu8) | 0x80u8)
+        n = n >> 7u32
+    }
+    w.buf.push_byte(n.to_u8())
+}
+
+/// Write an unsigned ULEB128 64-bit varint directly to `buf` with single-byte fast path.
+@inline(always)
+@overflow(wrap)
+pub fn CompactWriter.write_varint64(mut w: CompactWriter, val: u64) {
+    if val < 0x80u64 {
+        w.buf.push_byte(val.to_u8())
+        return
+    }
+    let n: u64 = val
+    while n >= 0x80u64 {
+        w.buf.push_byte((n.to_u8() & 0x7Fu8) | 0x80u8)
+        n = n >> 7u64
+    }
+    w.buf.push_byte(n.to_u8())
+}
+
+/// Write a Compact Protocol RPC message header from raw UTF-8 method name bytes.
+@inline
+pub fn CompactWriter.write_message_begin_bytes(
+    mut w: CompactWriter,
+    name: [u8],
+    msg_type: MessageType,
+    seq_id: i32,
+) fails { ThriftError } {
+    if name.len() > 0x7FFF_FFFFu64 {
+        fail .SizeLimit { size: name.len(), limit: 0x7FFF_FFFFu64 }
+    }
+    w.buf.push_byte(COMPACT_PROTOCOL_ID)
+    w.buf.push_byte((msg_type.to_u8() << 5u8) | COMPACT_VERSION)
+    w.write_varint32(seq_id.to_u32())
+    w.write_varint32(name.len().to_u32())
+    w.buf.push_bytes(name)
+    w.last_field_id = 0i16
+    w.pending_bool_has = false
+}
+
+/// Write a Compact Protocol RPC message header.
+@inline
+pub fn CompactWriter.write_message_begin(
+    mut w: CompactWriter,
+    name: str,
+    msg_type: MessageType,
+    seq_id: i32,
+) fails { ThriftError } {
+    let b: [u8] = name
+    w.write_message_begin_bytes(b, msg_type, seq_id)?
+}
+
+/// Finish writing a Compact message.
+@inline(always)
+pub fn CompactWriter.write_message_end(mut w: CompactWriter) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+}
+
+/// Begin writing a nested Compact struct (pushes `last_field_id` onto inline stack).
+@inline(always)
+pub fn CompactWriter.write_struct_begin(mut w: CompactWriter) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+    if w.stack_len >= w.max_depth {
+        fail .DepthLimit { max_depth: w.max_depth }
+    }
+    w.field_stack[w.stack_len.to_u64()] = w.last_field_id
+    w.stack_len += 1u32
+    w.last_field_id = 0i16
+}
+
+/// End writing a Compact struct (restores `last_field_id` from inline stack).
+@inline(always)
+pub fn CompactWriter.write_struct_end(mut w: CompactWriter) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+    if w.stack_len == 0u32 {
+        fail .StackUnderflow
+    }
+    w.stack_len -= 1u32
+    w.last_field_id = w.field_stack[w.stack_len.to_u64()]
+}
+
+/// Internal field header emitter using delta encoding (`delta 1..=15`) or long form (`0x00 | ct` + ZigZag `i16`).
+@inline(always)
+@overflow(wrap)
+priv fn CompactWriter.write_field_header(mut w: CompactWriter, compact_type: u8, id: i16) {
+    let delta: i32 = id.to_i32() - w.last_field_id.to_i32()
+    if delta > 0i32 && delta <= 15i32 {
+        w.buf.push_byte((delta.to_u8() << 4u8) | compact_type)
+    } else {
+        w.buf.push_byte(compact_type)
+        w.write_varint32(zigzag_encode_i16(id).to_u32())
+    }
+    w.last_field_id = id
+}
+
+/// Write a Compact struct field header.
+/// For `TType.Bool`, defers emitting the header byte until the matching `write_bool(val)` call
+/// so the boolean value is encoded inline inside the field header byte.
+@inline(always)
+pub fn CompactWriter.write_field_begin(mut w: CompactWriter, field_type: TType, id: i16) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+    if field_type == .Bool {
+        w.pending_bool_has = true
+        w.pending_bool_id = id
+        return
+    }
+    let ct: u8 = field_type.to_compact_u8()?
+    w.write_field_header(ct, id)
+}
+
+/// Fast single-call helper to write a boolean struct field inline (`BoolTrue = 1` / `BoolFalse = 2`).
+@inline(always)
+pub fn CompactWriter.write_bool_field(mut w: CompactWriter, id: i16, val: bool) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+    let ct: u8 = if val { 1u8 } else { 2u8 }
+    w.write_field_header(ct, id)
+}
+
+/// Finish writing a field (verifies no pending boolean field was left unwritten).
+@inline(always)
+pub fn CompactWriter.write_field_end(mut w: CompactWriter) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+}
+
+/// Write the struct-terminating `STOP` field byte (`0x00`).
+@inline(always)
+pub fn CompactWriter.write_field_stop(mut w: CompactWriter) fails { ThriftError } {
+    if w.pending_bool_has {
+        fail .PendingBoolField { field_id: w.pending_bool_id }
+    }
+    w.buf.push_byte(0u8)
+}
+
+/// Write a boolean: emits inline header byte if preceded by `write_field_begin(.Bool, id)`,
+/// or emits a 1-byte collection element (`1` = true, `2` = false) otherwise.
+@inline(always)
+pub fn CompactWriter.write_bool(mut w: CompactWriter, val: bool) {
+    if w.pending_bool_has {
+        let id: i16 = w.pending_bool_id
+        w.pending_bool_has = false
+        let ct: u8 = if val { 1u8 } else { 2u8 }
+        w.write_field_header(ct, id)
+    } else {
+        w.buf.push_byte(if val { 1u8 } else { 2u8 })
+    }
+}
+
+/// Write a signed 8-bit integer.
+@inline(always)
+pub fn CompactWriter.write_i8(mut w: CompactWriter, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+/// Write a ZigZag + ULEB128 signed 16-bit integer.
+@inline(always)
+pub fn CompactWriter.write_i16(mut w: CompactWriter, v: i16) {
+    w.write_varint32(zigzag_encode_i16(v).to_u32())
+}
+
+/// Write a ZigZag + ULEB128 signed 32-bit integer.
+@inline(always)
+pub fn CompactWriter.write_i32(mut w: CompactWriter, v: i32) {
+    w.write_varint32(zigzag_encode_i32(v))
+}
+
+/// Write a ZigZag + ULEB128 signed 64-bit integer.
+@inline(always)
+pub fn CompactWriter.write_i64(mut w: CompactWriter, v: i64) {
+    w.write_varint64(zigzag_encode_i64(v))
+}
+
+/// Write an IEEE-754 **little-endian** 64-bit float (`double`), per `thrift-compact-protocol.md`.
+@inline(always)
+pub fn CompactWriter.write_double(mut w: CompactWriter, v: f64) {
+    w.buf.push_u64_le(std.f64.to_bits(v))
+}
+
+/// Write a 16-byte network-order UUID (no length prefix).
+@inline(always)
+pub fn CompactWriter.write_uuid(mut w: CompactWriter, u: Uuid) {
+    w.buf.push_u64_be(u.hi)
+    w.buf.push_u64_be(u.lo)
+}
+
+/// Write a varint32-length-prefixed binary byte slice.
+@inline(always)
+pub fn CompactWriter.write_bytes(mut w: CompactWriter, b: [u8]) fails { ThriftError } {
+    if b.len() > 0x7FFF_FFFFu64 {
+        fail .SizeLimit { size: b.len(), limit: 0x7FFF_FFFFu64 }
+    }
+    w.write_varint32(b.len().to_u32())
+    w.buf.push_bytes(b)
+}
+
+/// Write a varint32-length-prefixed UTF-8 string.
+@inline(always)
+pub fn CompactWriter.write_string(mut w: CompactWriter, s: str) fails { ThriftError } {
+    let b: [u8] = s
+    w.write_bytes(b)?
+}
+
+/// Write a Compact Protocol list header (`0..=14` inline nibble, or `0xF0 | ct` + varint32).
+@inline(always)
+pub fn CompactWriter.write_list_begin(mut w: CompactWriter, elem_type: TType, size: u32) fails { ThriftError } {
+    if size > 0x7FFF_FFFFu32 {
+        fail .SizeLimit { size: size.to_u64(), limit: 0x7FFF_FFFFu64 }
+    }
+    let ct: u8 = elem_type.to_compact_collection_u8()?
+    if size <= 14u32 {
+        w.buf.push_byte((size.to_u8() << 4u8) | ct)
+    } else {
+        w.buf.push_byte(0xF0u8 | ct)
+        w.write_varint32(size)
+    }
+}
+
+/// Finish writing a list (no-op on the wire).
+@inline(always)
+pub fn CompactWriter.write_list_end(mut w: CompactWriter) {
+    let _ = w.stack_len
+}
+
+/// Write a Compact Protocol set header (`0..=14` inline nibble, or `0xF0 | ct` + varint32).
+@inline(always)
+pub fn CompactWriter.write_set_begin(mut w: CompactWriter, elem_type: TType, size: u32) fails { ThriftError } {
+    w.write_list_begin(elem_type, size)?
+}
+
+/// Finish writing a set (no-op on the wire).
+@inline(always)
+pub fn CompactWriter.write_set_end(mut w: CompactWriter) {
+    let _ = w.stack_len
+}
+
+/// Write a Compact Protocol map header (`0x00` for empty; varint32 + `(ktype << 4) | vtype` otherwise).
+@inline(always)
+pub fn CompactWriter.write_map_begin(
+    mut w: CompactWriter,
+    key_type: TType,
+    value_type: TType,
+    size: u32,
+) fails { ThriftError } {
+    if size > 0x7FFF_FFFFu32 {
+        fail .SizeLimit { size: size.to_u64(), limit: 0x7FFF_FFFFu64 }
+    }
+    if size == 0u32 {
+        w.buf.push_byte(0u8)
+        return
+    }
+    let kt: u8 = key_type.to_compact_collection_u8()?
+    let vt: u8 = value_type.to_compact_collection_u8()?
+    w.write_varint32(size)
+    w.buf.push_byte((kt << 4u8) | vt)
+}
+
+/// Finish writing a map (no-op on the wire).
+@inline(always)
+pub fn CompactWriter.write_map_end(mut w: CompactWriter) {
+    let _ = w.stack_len
+}

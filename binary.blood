@@ -1,0 +1,781 @@
+/// Apache Thrift Binary Protocol (`TBinaryProtocol`) zero-copy reader and single-pass writer.
+///
+/// Conforms byte-for-byte with `doc/specs/thrift-binary-protocol.md` and `apache/thrift/lib/rs`:
+/// - Strict (`0x8001_0000 | msg_type`) and non-strict legacy message headers
+/// - Big-endian integers (`i8`, `i16`, `i32`, `i64`) and IEEE-754 big-endian `f64`
+/// - 16-byte network-order UUIDs, length-prefixed binary/UTF-8 strings
+/// - Nested structs, lists, sets, maps, and zero-allocation `skip_field` with O(1) fixed-width skips
+namespace thrift_wire
+
+// ---------------------------------------------------------------------------
+// BinaryReader (zero-copy @derive(Copy) cursor over [u8])
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, `@derive(Copy)` reader for Apache Thrift Binary Protocol payloads.
+@derive(Copy)
+pub struct BinaryReader {
+    priv data: [u8]
+    priv pos: u64
+    priv strict: bool
+    priv limits: Limits
+    priv depth: u32
+}
+
+/// Create a strict `BinaryReader` with default Apache Thrift safety limits.
+@inline(always)
+pub fn BinaryReader.new(data: [u8]) -> BinaryReader {
+    BinaryReader {
+        data,
+        pos: 0u64,
+        strict: true,
+        limits: Limits.default(),
+        depth: 0u32,
+    }
+}
+
+/// Create a `BinaryReader` with explicit strict mode and safety limits.
+@inline(always)
+pub fn BinaryReader.with_options(data: [u8], strict: bool, limits: Limits) -> BinaryReader {
+    BinaryReader {
+        data,
+        pos: 0u64,
+        strict,
+        limits,
+        depth: 0u32,
+    }
+}
+
+/// Current byte offset within the input slice.
+@inline(always)
+pub fn BinaryReader.pos(r: BinaryReader) -> u64 {
+    r.pos
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.remaining(r: BinaryReader) -> u64 {
+    r.data.len() - r.pos
+}
+
+/// True iff all bytes have been consumed.
+@inline(always)
+pub fn BinaryReader.is_empty(r: BinaryReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Borrow the full underlying byte slice.
+@inline(always)
+pub fn BinaryReader.source(r: BinaryReader) -> [u8] {
+    r.data
+}
+
+/// Current struct nesting depth.
+@inline(always)
+pub fn BinaryReader.depth(r: BinaryReader) -> u32 {
+    r.depth
+}
+
+/// Active limits configuration.
+@inline(always)
+pub fn BinaryReader.limits(r: BinaryReader) -> Limits {
+    r.limits
+}
+
+/// Read one unsigned byte.
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_u8(mut r: BinaryReader) -> u8 fails { ThriftError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let v: u8 = r.data[at]
+    r.pos = at + 1u64
+    v
+}
+
+/// Read a boolean (`0` -> `false`, any nonzero byte -> `true`).
+@inline(always)
+pub fn BinaryReader.read_bool(mut r: BinaryReader) -> bool fails { ThriftError } {
+    r.read_u8()? != 0u8
+}
+
+/// Read a signed 8-bit integer.
+@inline(always)
+pub fn BinaryReader.read_i8(mut r: BinaryReader) -> i8 fails { ThriftError } {
+    r.read_u8()?.to_i8()
+}
+
+/// Read a big-endian signed 16-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_i16(mut r: BinaryReader) -> i16 fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2u64 {
+        fail .UnexpectedEof { offset: at, needed: 2u64 }
+    }
+    let v: u16 = std.bytes.load_u16_be(r.data, at)
+    r.pos = at + 2u64
+    v.to_i16()
+}
+
+/// Read a big-endian signed 32-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_i32(mut r: BinaryReader) -> i32 fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let v: u32 = std.bytes.load_u32_be(r.data, at)
+    r.pos = at + 4u64
+    v.to_i32()
+}
+
+/// Read a big-endian signed 64-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_i64(mut r: BinaryReader) -> i64 fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let v: u64 = std.bytes.load_u64_be(r.data, at)
+    r.pos = at + 8u64
+    v.to_i64()
+}
+
+/// Read an IEEE-754 big-endian 64-bit float (`double`).
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_double(mut r: BinaryReader) -> f64 fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let bits: u64 = std.bytes.load_u64_be(r.data, at)
+    r.pos = at + 8u64
+    std.f64.from_bits(bits)
+}
+
+/// Read a 16-byte network-order UUID (no length prefix).
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_uuid(mut r: BinaryReader) -> Uuid fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 16u64 {
+        fail .UnexpectedEof { offset: at, needed: 16u64 }
+    }
+    let hi: u64 = std.bytes.load_u64_be(r.data, at)
+    let lo: u64 = std.bytes.load_u64_be(r.data, at + 8u64)
+    r.pos = at + 16u64
+    Uuid { hi, lo }
+}
+
+/// Read and validate a non-negative Binary Protocol binary/string length prefix.
+@inline(always)
+priv fn BinaryReader.read_binary_len(mut r: BinaryReader) -> u64 fails { ThriftError } {
+    let raw: i32 = r.read_i32()?
+    if raw < 0i32 {
+        fail .NegativeSize { size: raw }
+    }
+    let len: u64 = raw.to_u64()
+    r.limits.check_string_len(len)?
+    len
+}
+
+/// Borrow the next length-prefixed binary payload as a zero-copy slice.
+@inline(always)
+@overflow(wrap)
+pub fn BinaryReader.read_bytes_view(mut r: BinaryReader) -> [u8] fails { ThriftError } {
+    let len: u64 = r.read_binary_len()?
+    let at: u64 = r.pos
+    if r.data.len() - at < len {
+        fail .UnexpectedEof { offset: at, needed: len }
+    }
+    r.pos = at + len
+    r.data[at..at + len]
+}
+
+/// Read the next length-prefixed binary payload into an owned `Vec<u8>`.
+@inline
+pub fn BinaryReader.read_bytes(mut r: BinaryReader) -> Vec<u8> fails { ThriftError } {
+    let s: [u8] = r.read_bytes_view()?
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    out.push_bytes(s)
+    out
+}
+
+/// Borrow the next length-prefixed UTF-8 string bytes without heap allocation, validating UTF-8.
+@inline
+@overflow(wrap)
+pub fn BinaryReader.read_str_view(mut r: BinaryReader) -> [u8] fails { ThriftError } {
+    let start_pos: u64 = r.pos
+    let s: [u8] = r.read_bytes_view()?
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { at } => {
+            r.pos = start_pos
+            fail .InvalidUtf8 { at }
+        },
+    }
+    s
+}
+
+/// Read the next length-prefixed UTF-8 string into an owned `str`.
+@inline
+pub fn BinaryReader.read_string(mut r: BinaryReader) -> str fails { ThriftError } {
+    let s: [u8] = r.read_bytes_view()?
+    std.bytes.to_str(s) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+}
+
+/// Read a Binary Protocol RPC message header without allocating the method name.
+/// Supports both strict (`0x8001_0000 | msg_type`) and non-strict legacy encodings.
+@inline
+@overflow(wrap)
+pub fn BinaryReader.read_message_begin_view(mut r: BinaryReader) -> MessageHeaderView fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let first: u32 = std.bytes.load_u32_be(r.data, at)
+    r.pos = at + 4u64
+    if (first & 0x8000_0000u32) != 0u32 {
+        if (first & BINARY_VERSION_MASK) != BINARY_VERSION_1 {
+            fail .BadVersion { header: first }
+        }
+        let msg_type: MessageType = MessageType.from_u8((first & 0xFFu32).to_u8())?
+        let name_len: u64 = r.read_binary_len()?
+        let name_start: u64 = r.pos
+        if r.data.len() - name_start < name_len {
+            fail .UnexpectedEof { offset: name_start, needed: name_len }
+        }
+        std.bytes.validate_utf8(r.data[name_start..name_start + name_len]) catch {
+            std.Malformed { at: bad_at } => fail .InvalidUtf8 { at: bad_at },
+        }
+        r.pos = name_start + name_len
+        let seq_id: i32 = r.read_i32()?
+        MessageHeaderView { name_start, name_len, msg_type, seq_id }
+    } else {
+        if r.strict {
+            fail .BadVersion { header: first }
+        }
+        let name_len: u64 = first.to_u64()
+        r.limits.check_string_len(name_len)?
+        let name_start: u64 = r.pos
+        if r.data.len() - name_start < name_len {
+            fail .UnexpectedEof { offset: name_start, needed: name_len }
+        }
+        std.bytes.validate_utf8(r.data[name_start..name_start + name_len]) catch {
+            std.Malformed { at: bad_at } => fail .InvalidUtf8 { at: bad_at },
+        }
+        r.pos = name_start + name_len
+        let msg_type: MessageType = MessageType.from_u8(r.read_u8()?)?
+        let seq_id: i32 = r.read_i32()?
+        MessageHeaderView { name_start, name_len, msg_type, seq_id }
+    }
+}
+
+/// Read a Binary Protocol RPC message header with owned method name.
+@inline
+pub fn BinaryReader.read_message_begin(mut r: BinaryReader) -> MessageHeader fails { ThriftError } {
+    let view: MessageHeaderView = r.read_message_begin_view()?
+    let name: str = std.bytes.to_str(r.data[view.name_start..view.name_start + view.name_len]) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at },
+    }
+    MessageHeader {
+        name,
+        msg_type: view.msg_type,
+        seq_id: view.seq_id,
+    }
+}
+
+/// Finish reading a Binary Protocol RPC message (no-op on the wire).
+@inline(always)
+pub fn BinaryReader.read_message_end(mut r: BinaryReader) {
+    let _ = r.pos
+}
+
+/// Begin reading a Thrift struct (enforces recursion depth limit).
+@inline(always)
+pub fn BinaryReader.read_struct_begin(mut r: BinaryReader) fails { ThriftError } {
+    if r.limits.max_depth != 0u32 && r.depth >= r.limits.max_depth {
+        fail .DepthLimit { max_depth: r.limits.max_depth }
+    }
+    r.depth += 1u32
+}
+
+/// End reading a Thrift struct.
+@inline(always)
+pub fn BinaryReader.read_struct_end(mut r: BinaryReader) fails { ThriftError } {
+    if r.depth == 0u32 {
+        fail .StackUnderflow
+    }
+    r.depth -= 1u32
+}
+
+/// Read the next struct field header (`field_type == .Stop` marks the end of the struct).
+@inline(always)
+pub fn BinaryReader.read_field_begin(mut r: BinaryReader) -> FieldHeader fails { ThriftError } {
+    let raw_type: u8 = r.read_u8()?
+    let field_type: TType = TType.from_binary_u8(raw_type)?
+    if field_type == .Stop {
+        FieldHeader { field_type: .Stop, id: 0i16 }
+    } else {
+        let id: i16 = r.read_i16()?
+        FieldHeader { field_type, id }
+    }
+}
+
+/// Finish reading a field (no-op on the wire).
+@inline(always)
+pub fn BinaryReader.read_field_end(mut r: BinaryReader) {
+    let _ = r.pos
+}
+
+/// Read a Binary Protocol list header (`elem_type: u8`, `size: i32 BE`).
+@inline(always)
+pub fn BinaryReader.read_list_begin(mut r: BinaryReader) -> ListHeader fails { ThriftError } {
+    let elem_type: TType = TType.from_binary_u8(r.read_u8()?)?
+    let raw_size: i32 = r.read_i32()?
+    if raw_size < 0i32 {
+        fail .NegativeSize { size: raw_size }
+    }
+    let size: u32 = raw_size.to_u32()
+    r.limits.check_container(size.to_u64(), elem_type.min_binary_size())?
+    ListHeader { elem_type, size }
+}
+
+/// Finish reading a list (no-op on the wire).
+@inline(always)
+pub fn BinaryReader.read_list_end(mut r: BinaryReader) {
+    let _ = r.pos
+}
+
+/// Read a Binary Protocol set header (`elem_type: u8`, `size: i32 BE`).
+@inline(always)
+pub fn BinaryReader.read_set_begin(mut r: BinaryReader) -> SetHeader fails { ThriftError } {
+    let elem_type: TType = TType.from_binary_u8(r.read_u8()?)?
+    let raw_size: i32 = r.read_i32()?
+    if raw_size < 0i32 {
+        fail .NegativeSize { size: raw_size }
+    }
+    let size: u32 = raw_size.to_u32()
+    r.limits.check_container(size.to_u64(), elem_type.min_binary_size())?
+    SetHeader { elem_type, size }
+}
+
+/// Finish reading a set (no-op on the wire).
+@inline(always)
+pub fn BinaryReader.read_set_end(mut r: BinaryReader) {
+    let _ = r.pos
+}
+
+/// Read a Binary Protocol map header (`key_type: u8`, `value_type: u8`, `size: i32 BE`).
+@inline(always)
+pub fn BinaryReader.read_map_begin(mut r: BinaryReader) -> MapHeader fails { ThriftError } {
+    let key_type: TType = TType.from_binary_u8(r.read_u8()?)?
+    let value_type: TType = TType.from_binary_u8(r.read_u8()?)?
+    let raw_size: i32 = r.read_i32()?
+    if raw_size < 0i32 {
+        fail .NegativeSize { size: raw_size }
+    }
+    let size: u32 = raw_size.to_u32()
+    let min_entry: u64 = key_type.min_binary_size() + value_type.min_binary_size()
+    r.limits.check_container(size.to_u64(), min_entry)?
+    MapHeader { key_type, value_type, size }
+}
+
+/// Finish reading a map (no-op on the wire).
+@inline(always)
+pub fn BinaryReader.read_map_end(mut r: BinaryReader) {
+    let _ = r.pos
+}
+
+/// Advance cursor by `n` bytes without allocating or reading payload bytes.
+@inline(always)
+@overflow(wrap)
+priv fn BinaryReader.skip_raw(mut r: BinaryReader, n: u64) fails { ThriftError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < n {
+        fail .UnexpectedEof { offset: at, needed: n }
+    }
+    r.pos = at + n
+}
+
+/// Recursively skip an unknown field of type `field_type` using the reader's configured max depth.
+/// Performs zero heap allocations and skips fixed-width lists/sets/maps in O(1).
+@inline
+pub fn BinaryReader.skip_field(mut r: BinaryReader, field_type: TType) fails { ThriftError } {
+    let d: u32 = if r.limits.max_depth == 0u32 { DEFAULT_MAX_DEPTH } else { r.limits.max_depth }
+    r.skip_field_with_depth(field_type, d)?
+}
+
+/// Recursively skip an unknown field of type `field_type` up to `max_depth` nesting levels.
+/// Performs zero heap allocations and handles non-UTF-8 binary fields cleanly.
+pub fn BinaryReader.skip_field_with_depth(
+    mut r: BinaryReader,
+    field_type: TType,
+    max_depth: u32,
+) fails { ThriftError } {
+    if max_depth == 0u32 {
+        fail .DepthLimit { max_depth: 0u32 }
+    }
+    match field_type {
+        .Bool | .I8 => r.skip_raw(1u64)?,
+        .I16 => r.skip_raw(2u64)?,
+        .I32 => r.skip_raw(4u64)?,
+        .I64 | .Double => r.skip_raw(8u64)?,
+        .Uuid => r.skip_raw(16u64)?,
+        .String => {
+            let len: u64 = r.read_binary_len()?
+            r.skip_raw(len)?
+        },
+        .Struct => {
+            r.read_struct_begin()?
+            let next_depth: u32 = max_depth - 1u32
+            loop {
+                let fh: FieldHeader = r.read_field_begin()?
+                if fh.field_type == .Stop {
+                    break
+                }
+                r.skip_field_with_depth(fh.field_type, next_depth)?
+            }
+            r.read_struct_end()?
+        },
+        .List => {
+            let lh: ListHeader = r.read_list_begin()?
+            let fixed: u64 = lh.elem_type.binary_fixed_size()
+            if fixed != 0u64 {
+                let count: u64 = lh.size.to_u64()
+                r.skip_raw(count * fixed)?
+            } else {
+                let next_depth: u32 = max_depth - 1u32
+                let i: u32 = 0u32
+                while i < lh.size {
+                    r.skip_field_with_depth(lh.elem_type, next_depth)?
+                    i += 1u32
+                }
+            }
+        },
+        .Set => {
+            let sh: SetHeader = r.read_set_begin()?
+            let fixed: u64 = sh.elem_type.binary_fixed_size()
+            if fixed != 0u64 {
+                let count: u64 = sh.size.to_u64()
+                r.skip_raw(count * fixed)?
+            } else {
+                let next_depth: u32 = max_depth - 1u32
+                let i: u32 = 0u32
+                while i < sh.size {
+                    r.skip_field_with_depth(sh.elem_type, next_depth)?
+                    i += 1u32
+                }
+            }
+        },
+        .Map => {
+            let mh: MapHeader = r.read_map_begin()?
+            let kf: u64 = mh.key_type.binary_fixed_size()
+            let vf: u64 = mh.value_type.binary_fixed_size()
+            if kf != 0u64 && vf != 0u64 {
+                let count: u64 = mh.size.to_u64()
+                r.skip_raw(count * (kf + vf))?
+            } else {
+                let next_depth: u32 = max_depth - 1u32
+                let i: u32 = 0u32
+                while i < mh.size {
+                    r.skip_field_with_depth(mh.key_type, next_depth)?
+                    r.skip_field_with_depth(mh.value_type, next_depth)?
+                    i += 1u32
+                }
+            }
+        },
+        other => fail .InvalidFieldType { raw: other.to_binary_u8() },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BinaryWriter (single-pass writer over std.bytes.Bytes)
+// ---------------------------------------------------------------------------
+
+/// Single-pass Apache Thrift Binary Protocol encoder writing directly into a reusable `std.bytes.Bytes`.
+pub struct BinaryWriter {
+    priv buf: std.bytes.Bytes
+    priv strict: bool
+    priv depth: u32
+    priv max_depth: u32
+}
+
+/// Create a strict `BinaryWriter` with default capacity and recursion depth limit (`64`).
+@inline
+pub fn BinaryWriter.new() -> BinaryWriter {
+    BinaryWriter {
+        buf: std.bytes.Bytes.new(),
+        strict: true,
+        depth: 0u32,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Create a strict `BinaryWriter` pre-allocated with `cap` bytes.
+@inline
+pub fn BinaryWriter.with_capacity(cap: u64) -> BinaryWriter {
+    BinaryWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        strict: true,
+        depth: 0u32,
+        max_depth: DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Create a `BinaryWriter` with explicit capacity, strict mode, and recursion limit.
+@inline
+pub fn BinaryWriter.with_options(cap: u64, strict: bool, max_depth: u32) -> BinaryWriter {
+    BinaryWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        strict,
+        depth: 0u32,
+        max_depth,
+    }
+}
+
+/// Reset written bytes and nesting depth while retaining allocated capacity for zero-alloc reuse.
+@inline(always)
+pub fn BinaryWriter.clear(mut w: BinaryWriter) {
+    w.buf.clear()
+    w.depth = 0u32
+}
+
+/// Number of encoded bytes currently buffered.
+@inline(always)
+pub fn BinaryWriter.len(w: BinaryWriter) -> u64 {
+    w.buf.len()
+}
+
+/// True iff no bytes have been written.
+@inline(always)
+pub fn BinaryWriter.is_empty(w: BinaryWriter) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrow the encoded bytes without copying.
+@inline(always)
+pub fn BinaryWriter.as_bytes(w: BinaryWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return the encoded bytes as a `Vec<u8>` without copying.
+@inline
+pub fn BinaryWriter.into_vec(move w: BinaryWriter) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Consume the writer and return the underlying `std.bytes.Bytes`.
+@inline
+pub fn BinaryWriter.into_bytes(move w: BinaryWriter) -> std.bytes.Bytes {
+    w.buf
+}
+
+/// Reserve at least `extra` additional bytes of capacity.
+@inline(always)
+pub fn BinaryWriter.reserve(mut w: BinaryWriter, extra: u64) {
+    w.buf.reserve(extra)
+}
+
+/// Write a Binary Protocol RPC message header from raw UTF-8 method name bytes.
+@inline
+pub fn BinaryWriter.write_message_begin_bytes(
+    mut w: BinaryWriter,
+    name: [u8],
+    msg_type: MessageType,
+    seq_id: i32,
+) fails { ThriftError } {
+    if name.len() > 0x7FFF_FFFFu64 {
+        fail .SizeLimit { size: name.len(), limit: 0x7FFF_FFFFu64 }
+    }
+    if w.strict {
+        let header: u32 = BINARY_VERSION_1 | msg_type.to_u8().to_u32()
+        w.buf.push_u32_be(header)
+        w.buf.push_u32_be(name.len().to_u32())
+        w.buf.push_bytes(name)
+        w.buf.push_u32_be(seq_id.to_u32())
+    } else {
+        w.buf.push_u32_be(name.len().to_u32())
+        w.buf.push_bytes(name)
+        w.buf.push_byte(msg_type.to_u8())
+        w.buf.push_u32_be(seq_id.to_u32())
+    }
+}
+
+/// Write a Binary Protocol RPC message header.
+@inline
+pub fn BinaryWriter.write_message_begin(
+    mut w: BinaryWriter,
+    name: str,
+    msg_type: MessageType,
+    seq_id: i32,
+) fails { ThriftError } {
+    let b: [u8] = name
+    w.write_message_begin_bytes(b, msg_type, seq_id)?
+}
+
+/// Finish writing a message (no-op on the wire).
+@inline(always)
+pub fn BinaryWriter.write_message_end(mut w: BinaryWriter) {
+    let _ = w.depth
+}
+
+/// Begin writing a struct (tracks recursion depth).
+@inline(always)
+pub fn BinaryWriter.write_struct_begin(mut w: BinaryWriter) fails { ThriftError } {
+    if w.max_depth != 0u32 && w.depth >= w.max_depth {
+        fail .DepthLimit { max_depth: w.max_depth }
+    }
+    w.depth += 1u32
+}
+
+/// End writing a struct.
+@inline(always)
+pub fn BinaryWriter.write_struct_end(mut w: BinaryWriter) fails { ThriftError } {
+    if w.depth == 0u32 {
+        fail .StackUnderflow
+    }
+    w.depth -= 1u32
+}
+
+/// Write a struct field header (`type: u8` + `id: i16 BE`).
+@inline(always)
+pub fn BinaryWriter.write_field_begin(mut w: BinaryWriter, field_type: TType, id: i16) {
+    w.buf.push_byte(field_type.to_binary_u8())
+    if field_type != .Stop {
+        w.buf.push_u16_be(id.to_u16())
+    }
+}
+
+/// Finish writing a field (no-op on the wire).
+@inline(always)
+pub fn BinaryWriter.write_field_end(mut w: BinaryWriter) {
+    let _ = w.depth
+}
+
+/// Write the struct-terminating `STOP` field byte (`0x00`).
+@inline(always)
+pub fn BinaryWriter.write_field_stop(mut w: BinaryWriter) {
+    w.buf.push_byte(0u8)
+}
+
+/// Write a boolean (`1` for `true`, `0` for `false`).
+@inline(always)
+pub fn BinaryWriter.write_bool(mut w: BinaryWriter, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Write a signed 8-bit integer.
+@inline(always)
+pub fn BinaryWriter.write_i8(mut w: BinaryWriter, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+/// Write a big-endian signed 16-bit integer.
+@inline(always)
+pub fn BinaryWriter.write_i16(mut w: BinaryWriter, v: i16) {
+    w.buf.push_u16_be(v.to_u16())
+}
+
+/// Write a big-endian signed 32-bit integer.
+@inline(always)
+pub fn BinaryWriter.write_i32(mut w: BinaryWriter, v: i32) {
+    w.buf.push_u32_be(v.to_u32())
+}
+
+/// Write a big-endian signed 64-bit integer.
+@inline(always)
+pub fn BinaryWriter.write_i64(mut w: BinaryWriter, v: i64) {
+    w.buf.push_u64_be(v.to_u64())
+}
+
+/// Write an IEEE-754 big-endian 64-bit float (`double`).
+@inline(always)
+pub fn BinaryWriter.write_double(mut w: BinaryWriter, v: f64) {
+    w.buf.push_u64_be(std.f64.to_bits(v))
+}
+
+/// Write a 16-byte network-order UUID (no length prefix).
+@inline(always)
+pub fn BinaryWriter.write_uuid(mut w: BinaryWriter, u: Uuid) {
+    w.buf.push_u64_be(u.hi)
+    w.buf.push_u64_be(u.lo)
+}
+
+/// Write a length-prefixed binary byte slice.
+@inline(always)
+pub fn BinaryWriter.write_bytes(mut w: BinaryWriter, b: [u8]) fails { ThriftError } {
+    if b.len() > 0x7FFF_FFFFu64 {
+        fail .SizeLimit { size: b.len(), limit: 0x7FFF_FFFFu64 }
+    }
+    w.buf.push_u32_be(b.len().to_u32())
+    w.buf.push_bytes(b)
+}
+
+/// Write a length-prefixed UTF-8 string.
+@inline(always)
+pub fn BinaryWriter.write_string(mut w: BinaryWriter, s: str) fails { ThriftError } {
+    let b: [u8] = s
+    w.write_bytes(b)?
+}
+
+/// Write a Binary Protocol list header (`elem_type: u8`, `size: i32 BE`).
+@inline(always)
+pub fn BinaryWriter.write_list_begin(mut w: BinaryWriter, elem_type: TType, size: u32) fails { ThriftError } {
+    if size > 0x7FFF_FFFFu32 {
+        fail .SizeLimit { size: size.to_u64(), limit: 0x7FFF_FFFFu64 }
+    }
+    w.buf.push_byte(elem_type.to_binary_u8())
+    w.buf.push_u32_be(size)
+}
+
+/// Finish writing a list (no-op on the wire).
+@inline(always)
+pub fn BinaryWriter.write_list_end(mut w: BinaryWriter) {
+    let _ = w.depth
+}
+
+/// Write a Binary Protocol set header (`elem_type: u8`, `size: i32 BE`).
+@inline(always)
+pub fn BinaryWriter.write_set_begin(mut w: BinaryWriter, elem_type: TType, size: u32) fails { ThriftError } {
+    if size > 0x7FFF_FFFFu32 {
+        fail .SizeLimit { size: size.to_u64(), limit: 0x7FFF_FFFFu64 }
+    }
+    w.buf.push_byte(elem_type.to_binary_u8())
+    w.buf.push_u32_be(size)
+}
+
+/// Finish writing a set (no-op on the wire).
+@inline(always)
+pub fn BinaryWriter.write_set_end(mut w: BinaryWriter) {
+    let _ = w.depth
+}
+
+/// Write a Binary Protocol map header (`key_type: u8`, `value_type: u8`, `size: i32 BE`).
+@inline(always)
+pub fn BinaryWriter.write_map_begin(
+    mut w: BinaryWriter,
+    key_type: TType,
+    value_type: TType,
+    size: u32,
+) fails { ThriftError } {
+    if size > 0x7FFF_FFFFu32 {
+        fail .SizeLimit { size: size.to_u64(), limit: 0x7FFF_FFFFu64 }
+    }
+    w.buf.push_byte(key_type.to_binary_u8())
+    w.buf.push_byte(value_type.to_binary_u8())
+    w.buf.push_u32_be(size)
+}
+
+/// Finish writing a map (no-op on the wire).
+@inline(always)
+pub fn BinaryWriter.write_map_end(mut w: BinaryWriter) {
+    let _ = w.depth
+}
