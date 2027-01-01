@@ -26,3 +26,6 @@
 - `idl.blood` (1088 LOC, 2 pub fn, 19 pub types)
 - `types.blood` (484 LOC, 6 pub fn, 20 pub types)
 - `value.blood` (931 LOC, 20 pub fn, 6 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
