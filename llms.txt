@@ -1,0 +1,28 @@
+# thrift-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) Apache Thrift Binary & Compact wire protocols, Framed transport, zero-AST cross-protocol transcoder, and .thrift IDL parser
+
+- Version: v0.1.0
+- Package name: thrift_wire
+- Install: `blood pkg add github:Blood-Libs/thrift-wire@v0.1.0 --name thrift_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/thrift-wire
+- Docs: https://blood-libs.github.io/thrift-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.255 ms vs Rust 0.439 ms (1.72x Rust/Blood)
+- WASM32: Blood 0.419 ms vs Rust 0.755 ms
+- Native ELF: Blood 210.6 KiB vs Rust 355.5 KiB (-41%)
+- Peak RSS: Blood 2136 KiB vs Rust 2188 KiB (-2%)
+
+## Modules (7 source files, 5902 LOC, 34 pub fn)
+- `binary.blood` (781 LOC, 0 pub fn, 2 pub types)
+- `compact.blood` (1008 LOC, 0 pub fn, 2 pub types)
+- `error.blood` (69 LOC, 0 pub fn, 2 pub types)
+- `framed.blood` (174 LOC, 6 pub fn, 1 pub types)
+- `idl.blood` (1088 LOC, 2 pub fn, 19 pub types)
+- `types.blood` (484 LOC, 6 pub fn, 20 pub types)
+- `value.blood` (931 LOC, 20 pub fn, 6 pub types)
